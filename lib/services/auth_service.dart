@@ -4,6 +4,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/pharmacy_profile.dart';
 import 'database_service.dart';
 
+/// Thrown when the email is not a pharmacy account (for example an admin or
+/// a customer account). The message is safe to show to the user.
+class PharmacyAuthException implements Exception {
+  final String message;
+  const PharmacyAuthException(this.message);
+
+  @override
+  String toString() => message;
+}
+
 class AuthService {
   final FirebaseAuth _auth = FirebaseAuth.instance;
   final FirebaseFirestore _db = FirebaseFirestore.instance;
@@ -11,12 +21,83 @@ class AuthService {
   Stream<User?> get authStateChanges => _auth.authStateChanges();
   User? get currentUser => _auth.currentUser;
 
+  // ─── Role checks ─────────────────────────────────────────────────────────
+  /// True only when the email belongs to a registered pharmacy.
+  ///
+  /// Admin and customer emails must never pass this check, so a reset link or
+  /// a pharmacy session is never handed to them. `pharmacies` and
+  /// `pharmacyIndex` are world-readable, so this works while signed out.
+  Future<bool> isPharmacyEmail(String email) async {
+    final clean = email.trim();
+    if (clean.isEmpty || !clean.contains('@')) return false;
+
+    final variants = <String>{clean, clean.toLowerCase()};
+    for (final variant in variants) {
+      final snap = await _db
+          .collection('pharmacies')
+          .where('email', isEqualTo: variant)
+          .limit(1)
+          .get();
+      if (snap.docs.isNotEmpty) return true;
+
+      final indexSnap = await _db
+          .collection('pharmacyIndex')
+          .where('email', isEqualTo: variant)
+          .limit(1)
+          .get();
+      if (indexSnap.docs.isNotEmpty) return true;
+    }
+    return false;
+  }
+
+  /// True only when the signed-in [uid] is linked to a pharmacy record.
+  Future<bool> isPharmacyAccount({required String uid, String email = ''}) async {
+    if (uid.isEmpty) return false;
+
+    // 1. users/{uid} — written at sign-up and every session resolve.
+    final userSnap = await _db.collection('users').doc(uid).get();
+    if (userSnap.exists) {
+      final data = userSnap.data() ?? const <String, dynamic>{};
+      if ((data['role'] ?? '').toString().toLowerCase() == 'pharmacy') return true;
+      if ((data['pharmacyId'] ?? '').toString().trim().isNotEmpty) return true;
+    }
+
+    // 2. Root pharmacy doc keyed by uid.
+    if ((await _db.collection('pharmacies').doc(uid).get()).exists) return true;
+
+    // 3. Owner / legacy uid fields on a pharmacy doc.
+    for (final field in const ['ownerUid', 'uid']) {
+      final snap = await _db
+          .collection('pharmacies')
+          .where(field, isEqualTo: uid)
+          .limit(1)
+          .get();
+      if (snap.docs.isNotEmpty) return true;
+    }
+
+    // 4. Last resort: the pharmacy's own email field.
+    if (email.trim().isNotEmpty) return isPharmacyEmail(email);
+    return false;
+  }
+
   // ─── Sign In ────────────────────────────────────────────────────────────
+  /// Signs in, then verifies the account is a pharmacy. An admin or customer
+  /// account is signed out again and rejected here.
   Future<UserCredential?> signIn(String email, String password) async {
-    return await _auth.signInWithEmailAndPassword(
+    final credential = await _auth.signInWithEmailAndPassword(
       email: email.trim(),
       password: password.trim(),
     );
+
+    final uid = credential.user?.uid ?? '';
+    final allowed = await isPharmacyAccount(uid: uid, email: email);
+    if (!allowed) {
+      await _auth.signOut();
+      throw const PharmacyAuthException(
+        'This email is not a pharmacy account. Admins and customers must use their own app.',
+      );
+    }
+    return credential;
   }
 
   // ─── Sign Up ─────────────────────────────────────────────────────────────
@@ -121,6 +202,8 @@ class AuthService {
     // 4. Canonical user identity record: users/{uid}
     final userRef = _db.collection('users').doc(uid);
     batch.set(userRef, {
+      // Role marker: only a pharmacy account may sign in to this app.
+      'role': 'pharmacy',
       'pharmacyId': pharmacyDocId,
       'path': rootRef.path,
       'cityId': cityKey,
@@ -329,6 +412,7 @@ class AuthService {
       final areaId = (data['areaId'] ?? PharmacyProfile.toKey(area)).toString();
 
       await _db.collection('users').doc(uid).set({
+        'role': 'pharmacy',
         'pharmacyId': pharmacyId,
         'path': docPath,
         'cityId': cityId,
@@ -426,6 +510,7 @@ class AuthService {
     }, SetOptions(merge: true));
 
     batch.set(_db.collection('users').doc(uid), {
+      'role': 'pharmacy',
       'pharmacyId': cleanSlug,
       'path': rootRef.path,
       'cityId': 'dehradun',
@@ -532,7 +617,15 @@ class AuthService {
     await _auth.signOut();
   }
 
+  /// Sends the reset link ONLY when the email is a registered pharmacy.
+  /// Admin and customer emails are refused so this route cannot reset them.
   Future<void> sendPasswordReset(String email) async {
+    final allowed = await isPharmacyEmail(email);
+    if (!allowed) {
+      throw const PharmacyAuthException(
+        'This email is not registered as a pharmacy. No reset link was sent.',
+      );
+    }
     await _auth.sendPasswordResetEmail(email: email.trim());
   }
 }

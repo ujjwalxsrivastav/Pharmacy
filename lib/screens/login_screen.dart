@@ -666,6 +666,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
               _passCtrl.text,
             );
       }
+    } on PharmacyAuthException catch (e) {
+      // Admin / customer account tried to use the pharmacy app.
+      _snack(e.message);
     } on Exception catch (e) {
       _snack(_friendlyError(e.toString()));
     }
@@ -704,7 +707,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    'Enter your registered email address to receive password reset instructions.',
+                    'Enter your registered pharmacy email to receive password reset instructions. Admin and customer emails cannot reset here.',
                     style: GoogleFonts.inter(fontSize: 13, color: Colors.grey[600]),
                   ),
                   const SizedBox(height: 16),
@@ -748,6 +751,17 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                                 SnackBar(
                                   content: Text('Password reset link sent to $email! Check your inbox.'),
                                   backgroundColor: AppColors.success,
+                                ),
+                              );
+                            }
+                          } on PharmacyAuthException catch (e) {
+                            // Not a pharmacy email: no link was sent.
+                            if (ctx.mounted) {
+                              setDlgState(() => isSending = false);
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(e.message),
+                                  backgroundColor: AppColors.error,
                                 ),
                               );
                             }
