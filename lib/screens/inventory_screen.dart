@@ -8,6 +8,7 @@ import '../providers/providers.dart';
 import '../services/database_service.dart';
 import '../models/medicine.dart';
 import '../widgets/skeleton_loader.dart';
+import 'catalogue_picker_screen.dart';
 import 'purchase_orders_screen.dart';
 
 class InventoryScreen extends ConsumerStatefulWidget {
@@ -261,7 +262,7 @@ class _InventoryScreenState extends ConsumerState<InventoryScreen>
         ),
         child: FloatingActionButton.extended(
           heroTag: 'inventory_fab',
-          onPressed: () => _showAddMedicineSheet(context),
+          onPressed: () => _openCataloguePicker(context),
           icon: const Icon(Icons.add_rounded, size: 22),
           label: Text(
             'Add Medicine',
@@ -660,7 +661,7 @@ class _InventoryScreenState extends ConsumerState<InventoryScreen>
           ),
           const SizedBox(height: 6),
           Text(
-            'Tap "+ Add Medicine" to register your first item',
+            'Tap "+ Add Medicine" to pick an approved medicine from the catalogue',
             style: GoogleFonts.inter(
               fontSize: 13,
               color: colors.textSecondary,
@@ -1471,9 +1472,13 @@ class _InventoryScreenState extends ConsumerState<InventoryScreen>
     );
   }
 
-  // ─── Professional Add Medicine Sheet ──────────────────────────────────────
-  void _showAddMedicineSheet(BuildContext context) {
-    _showMedicineFormSheet(context, null);
+  // ─── Add medicine from the Root Pharmacy catalogue ────────────────────────
+  // A pharmacy never invents a medicine: it picks an approved catalogue entry
+  // and adds only its own quantity / price / stock details.
+  Future<void> _openCataloguePicker(BuildContext context) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const CataloguePickerScreen()),
+    );
   }
 
   void _showEditMedicineSheet(BuildContext context, Medicine med) {

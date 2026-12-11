@@ -95,6 +95,38 @@ service cloud.firestore {
       return /databases/$(database)/documents/pharmacies/$(pharmacyId);
     }
 
+    // ── Root Pharmacy catalogue helpers ───────────────────────────
+    // `medicines/{medicineId}` is the central, admin-approved catalogue.
+    // A pharmacy inventory row is `pharmacies/{id}/stock/{medicineId}` and
+    // must point at an APPROVED catalogue entry; the central record itself
+    // is never duplicated per pharmacy.
+    function medicineDoc(medicineId) {
+      return /databases/$(database)/documents/medicines/$(medicineId);
+    }
+
+    function isApprovedMedicine(medicineId) {
+      return medicineId is string
+        && medicineId != ''
+        && exists(medicineDoc(medicineId))
+        && get(medicineDoc(medicineId)).data.get('approvalStatus', '') == 'approved';
+    }
+
+    // New catalogue-linked stock rows must reference an approved medicine.
+    // Legacy rows written before the catalogue existed carry no
+    // `catalogueLinked` flag and stay valid.
+    function catalogueLinkOk() {
+      return !('catalogueLinked' in request.resource.data)
+        || !(request.resource.data.get('catalogueLinked') == true)
+        || isApprovedMedicine(request.resource.data.get('medicineId', ''));
+    }
+
+    // Deletes carry no `request.resource`, so the catalogue check is skipped
+    // for them. Applying this to every pharmacy subcollection write is safe:
+    // only stock rows carry `catalogueLinked`.
+    function catalogueWriteOk() {
+      return request.method == 'delete' || catalogueLinkOk();
+    }
+
     // True when the signed-in user owns `pharmacies/{pharmacyId}`.
     // `ownerUid` is written at sign-up; `uid` is the legacy fallback.
     function isPharmacyOwner(pharmacyId) {
@@ -158,7 +190,7 @@ service cloud.firestore {
 
           match /{allSub=**} {
             allow read: if true;
-            allow write: if isAdmin() || updatesOwnPharmacyDoc();
+            allow write: if (isAdmin() || updatesOwnPharmacyDoc()) && catalogueWriteOk();
           }
         }
       }
@@ -172,13 +204,14 @@ service cloud.firestore {
 
       match /{allSub=**} {
         allow read: if true;
-        allow write: if isAdmin() || updatesOwnPharmacyDoc();
+        allow write: if (isAdmin() || updatesOwnPharmacyDoc()) && catalogueWriteOk();
       }
     }
 
     // ── Root pharmacies collection (and all subcollections) ───────
     // Subcollections (stock, sales, purchaseOrders, suppliers, counters)
-    // belong to the pharmacy doc above them.
+    // belong to the pharmacy doc above them. A new stock row that claims to
+    // come from the catalogue must point at an approved catalogue entry.
     match /pharmacies/{pharmacyId} {
       allow read: if true;
       allow create: if isAdmin() || createsOwnPharmacyDoc();
@@ -186,12 +219,28 @@ service cloud.firestore {
 
       match /{allSub=**} {
         allow read: if true;
-        allow write: if isAdmin() || isPharmacyOwner(pharmacyId);
+        allow write: if (isAdmin() || isPharmacyOwner(pharmacyId)) && catalogueWriteOk();
       }
     }
     match /{path=**}/pharmacies/{pharmacyId} {
       allow read: if true;
       allow write: if isAdmin() || createsOwnPharmacyDoc() || updatesOwnPharmacyDoc();
+    }
+
+    // ── Medicine requests (pharmacy owner → admin review) ─────────
+    // A pharmacy asks for a medicine that is missing from the catalogue.
+    // Only admins may approve or reject; a client can only add a `pending`
+    // request under its own uid and read its own requests.
+    match /medicine_requests/{requestId} {
+      allow read: if isAdmin() || (
+        isSignedIn() && resource.data.get('requestedByUid', '') == request.auth.uid
+      );
+      allow create: if isSignedIn()
+        && request.resource.data.get('requestedByUid', '') == request.auth.uid
+        && request.resource.data.get('status', '') == 'pending'
+        && request.resource.data.get('name', '') is string
+        && request.resource.data.get('name', '').size() > 0;
+      allow update, delete: if isAdmin();
     }
 
     // ── Fast index (pharmacy sign-up + lookups) ───────────────────

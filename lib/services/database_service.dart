@@ -1,6 +1,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/medicine.dart';
+import '../models/catalogue_medicine.dart';
 import '../models/sale.dart';
 import '../models/pharmacy_profile.dart';
 import '../models/supplier.dart';
@@ -265,6 +266,97 @@ class DatabaseService {
 
     // 3. Customer ecosystem products catalog (single write)
     _syncMedicineToEcosystem(medId, medicineWithId).catchError((_) {});
+  }
+
+  /// Add an APPROVED Root Pharmacy catalogue medicine to this pharmacy's
+  /// inventory.
+  ///
+  /// The stock doc id IS the catalogue medicine id, so one medicine has
+  /// exactly one inventory row per pharmacy and the row stays linked to the
+  /// central record (`medicineId` / `catalogueId`). Only pharmacy-specific
+  /// details are taken from the owner; name, manufacturer, strength and the
+  /// prescription flag always come from the catalogue.
+  Future<String> addCatalogueMedicine({
+    required CatalogueMedicine catalogue,
+    required int stock,
+    required double sellingPrice,
+    double costPrice = 0,
+    int reorderLevel = 10,
+    String batchNo = '',
+    String rackShelf = '',
+    DateTime? expiryDate,
+    String addedByUid = '',
+  }) async {
+    final medId = catalogue.id;
+    if (medId.isEmpty) {
+      throw Exception('Missing catalogue medicine id.');
+    }
+    if (sellingPrice < 0) {
+      throw Exception('Selling price cannot be negative.');
+    }
+    if (stock < 0) {
+      throw Exception('Stock quantity cannot be negative.');
+    }
+
+    final rootStockRef = _rootPharmacyRef.collection('stock').doc(medId);
+    final existing = await rootStockRef.get();
+    if (existing.exists) {
+      throw Exception('${catalogue.name} is already in your inventory.');
+    }
+
+    final medicine = Medicine(
+      id: medId,
+      name: catalogue.name,
+      genericName: catalogue.genericName,
+      category:
+          catalogue.categoryName.isNotEmpty ? catalogue.categoryName : 'Medicines',
+      manufacturer: catalogue.manufacturer,
+      stock: stock,
+      reorderLevel: reorderLevel,
+      price: sellingPrice,
+      costPrice: costPrice,
+      hsn: catalogue.hsn,
+      gstSlab: catalogue.gstSlab,
+      batchNo: batchNo,
+      rxRequired: catalogue.rxRequired,
+      rackShelf: rackShelf,
+      expiryDate: expiryDate ?? DateTime.now().add(const Duration(days: 365)),
+    );
+
+    final data = <String, dynamic>{
+      ...medicine.toMap(),
+      'medicineId': medId,
+      'catalogueId': medId,
+      'catalogueLinked': true,
+      'catalogueStatus': 'approved',
+      'source': 'catalogue',
+      'unit': catalogue.unit,
+      'mrp': catalogue.mrp > 0 ? catalogue.mrp : sellingPrice,
+      'pharmacyId': pharmacyId,
+      'pharmacyName': pharmacyName,
+      'cityId': location.cityId,
+      'areaId': location.areaId,
+      if (addedByUid.isNotEmpty) 'addedBy': addedByUid,
+      'isActive': true,
+      'updatedAt': FieldValue.serverTimestamp(),
+    };
+
+    // 1. Primary write — root pharmacy stock (canonical copy).
+    await rootStockRef.set(data);
+
+    // 2. Nested location mirror.
+    if (_nestedPharmacyRef.path != _rootPharmacyRef.path) {
+      _nestedPharmacyRef
+          .collection('stock')
+          .doc(medId)
+          .set(data, SetOptions(merge: true))
+          .catchError((_) {});
+    }
+
+    // 3. Customer ecosystem product snapshot (best effort).
+    _syncMedicineToEcosystem(medId, medicine).catchError((_) {});
+
+    return medId;
   }
 
   Future<void> updateMedicine(String id, Map<String, dynamic> data) async {
