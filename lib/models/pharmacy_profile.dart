@@ -8,6 +8,8 @@ class PharmacyProfile {
   final String handlerName;
   final String city;
   final String area;
+  final String state;
+  final String pincode;
   final GeoPoint? location;
   final String address;
   final String phone;
@@ -26,6 +28,8 @@ class PharmacyProfile {
     required this.handlerName,
     required this.city,
     required this.area,
+    this.state = '',
+    this.pincode = '',
     this.location,
     this.address = '',
     this.phone = '',
@@ -111,6 +115,8 @@ class PharmacyProfile {
 
     final pCity = _extractFirstNonEmpty(data, ['city', 'cityName', 'cityId']);
     final pArea = _extractFirstNonEmpty(data, ['area', 'areaName', 'areaId']);
+    final pState = _extractFirstNonEmpty(data, ['state', 'stateName', 'stateId']);
+    final pPincode = _extractFirstNonEmpty(data, ['pincode', 'pinCode', 'zip']);
     final pAddress = _extractFirstNonEmpty(data, ['address', 'storeAddress', 'fullAddress', 'street']);
     final pPhone = _extractFirstNonEmpty(data, ['phone', 'phoneNumber', 'mobile', 'contact', 'contactPhone']);
     final pGstin = _extractFirstNonEmpty(data, ['gstin', 'gst', 'gstNumber', 'gst_number']);
@@ -133,6 +139,8 @@ class PharmacyProfile {
       handlerName: hName,
       city: pCity,
       area: pArea,
+      state: pState,
+      pincode: pPincode,
       location: loc,
       address: pAddress,
       phone: pPhone,
@@ -170,6 +178,9 @@ class PharmacyProfile {
       'cityId': toKey(city),
       'area': area,
       'areaId': toKey(area),
+      'state': state,
+      'stateId': toKey(state),
+      'pincode': pincode,
       'address': address,
       'phone': phone,
       'isOpen': isOpen,
@@ -200,6 +211,8 @@ class PharmacyProfile {
     String? handlerName,
     String? city,
     String? area,
+    String? state,
+    String? pincode,
     GeoPoint? location,
     String? address,
     String? phone,
@@ -217,6 +230,8 @@ class PharmacyProfile {
       handlerName: handlerName ?? this.handlerName,
       city: city ?? this.city,
       area: area ?? this.area,
+      state: state ?? this.state,
+      pincode: pincode ?? this.pincode,
       location: location ?? this.location,
       address: address ?? this.address,
       phone: phone ?? this.phone,

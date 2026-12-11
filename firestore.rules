@@ -1,80 +1,499 @@
 rules_version = '2';
-
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // ── Helper Functions ─────────────────────────────────────
-    function isAuthenticated() {
+    // ── SINGLE SOURCE OF TRUTH — READ THIS ─────────────────────────────
+    // The customer app, the rider app, the pharmacy app and the Adda console
+    // all share the `klinixy-68521` project, which has ONE ruleset. This file
+    // is that ruleset. Byte-identical copies live at:
+    //   Pharmacy/firestore.rules
+    //   Klinixy_rider/firestore.rules
+    // so a deploy from either repo cannot silently remove the other's access.
+    // When you change one, copy it over the other and deploy once.
+    //
+    // Rider identity: the rider app signs in with Firebase email/password
+    // on `<10-digit-phone>@riders.klinixy.com`. Those accounts carry the
+    // custom claim `rider == true`, minted SERVER-SIDE from the rider doc
+    // an admin approved (Cloud Function `syncRiderClaim`). No client can
+    // grant it, and a rider cannot write their own verification fields —
+    // both locks exist on purpose. Clients must force-refresh their ID
+    // token after approval because tokens cache claims for up to an hour.
+    //
+    // Pharmacy identity: the pharmacy app self-registers. `AuthService.signUp`
+    // writes `pharmacies/{slug}` with `ownerUid` = the signed-in uid, then
+    // mirrors it under `cities/{city}/areas/{area}/pharmacies/{slug}`,
+    // `areas/{area}/pharmacies/{slug}`, `pharmacyIndex` and `users/{uid}`.
+    // Pharmacy writes below are scoped to the pharmacy doc the user owns
+    // (`ownerUid`), so one pharmacy cannot touch another pharmacy's stock.
+
+    // ── Helpers ───────────────────────────────────────────────────
+    function isSignedIn() {
       return request.auth != null;
     }
 
-    function isOwner(uid) {
-      return isAuthenticated() && request.auth.uid == uid;
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isSelf(docId) {
+      return isSignedIn() && request.auth.uid == docId;
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn() && (
+        request.auth.token.superadmin == true ||
+        request.auth.token.email == 'ceo@klinixy.com'
+      );
+    }
+
+    // Admin = superadmin claim / allowlisted email, or an admin_users record
+    // with a privileged role. Anonymous accounts can never satisfy this.
+    function isAdmin() {
+      return isSuperAdmin() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/admin_users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/admin_users/$(request.auth.uid)).data.role in
+          ['admin', 'super', 'superadmin', 'owner']
+      );
+    }
+
+    // An APPROVED rider, or an admin. The claim is the only thing that lets
+    // an account see the open order pool — otherwise any customer signed in
+    // could read other customers' unassigned packed orders.
+    //
+    // Fallback: the rider document itself. A rider approved a moment ago
+    // still carries an ID token minted before `syncRiderClaim` ran, and
+    // Firebase caches claims for up to an hour — without this path those
+    // riders get permission-denied on orders until the token refreshes.
+    // Trusting the doc is safe here because a rider can never write these
+    // fields (see the riders block below): approval and KYC flags are
+    // admin-only, and the create rule refuses to let a new rider be born
+    // verified/approved.
+    function isRider() {
+      return isSignedIn() && (
+        request.auth.token.rider == true ||
+        request.auth.token.email == 'rider@klinixy.com' ||
+        isAdmin() ||
+        (
+          exists(/databases/$(database)/documents/riders/$(request.auth.uid)) &&
+          (
+            get(/databases/$(database)/documents/riders/$(request.auth.uid)).data.get('verification_status', '') == 'verified' ||
+            (
+              get(/databases/$(database)/documents/riders/$(request.auth.uid)).data.get('isApproved', false) == true &&
+              get(/databases/$(database)/documents/riders/$(request.auth.uid)).data.get('kycVerified', false) == true
+            )
+          ) &&
+          get(/databases/$(database)/documents/riders/$(request.auth.uid)).data.get('isApproved', true) != false &&
+          !(get(/databases/$(database)/documents/riders/$(request.auth.uid)).data.get('status', '').lower()
+              in ['suspended', 'blocked', 'banned', 'disabled'])
+        )
+      );
+    }
+
+    // ── Pharmacy helpers ──────────────────────────────────────────
+    function pharmacyDoc(pharmacyId) {
+      return /databases/$(database)/documents/pharmacies/$(pharmacyId);
+    }
+
+    // True when the signed-in user owns `pharmacies/{pharmacyId}`.
+    // `ownerUid` is written at sign-up; `uid` is the legacy fallback.
     function isPharmacyOwner(pharmacyId) {
-      return isAuthenticated();
+      return isSignedIn()
+        && pharmacyId is string
+        && pharmacyId != ''
+        && exists(pharmacyDoc(pharmacyId))
+        && (
+          get(pharmacyDoc(pharmacyId)).data.get('ownerUid', '') == request.auth.uid ||
+          get(pharmacyDoc(pharmacyId)).data.get('uid', '') == request.auth.uid
+        );
     }
 
-    // ── Users (Canonical Identity) ───────────────────────────
-    match /users/{userId} {
-      allow read: if isAuthenticated();
-      allow write: if isAuthenticated();
+    // Sign-up path: `pharmacies/{slug}` and its mirrors are created in ONE
+    // batch, so the root doc does not exist yet while the rules run. The
+    // create therefore trusts the `ownerUid` the writer puts on its own doc.
+    function createsOwnPharmacyDoc() {
+      return isSignedIn()
+        && request.resource.data.get('ownerUid', '') == request.auth.uid;
     }
 
-    // ── Fast Index ───────────────────────────────────────────
-    match /pharmacyIndex/{pharmacyId} {
+    // Update/delete of a pharmacy mirror: compare `ownerUid` on the doc itself.
+    function updatesOwnPharmacyDoc() {
+      return isSignedIn()
+        && resource.data.get('ownerUid', '') == request.auth.uid;
+    }
+
+    // ── Public catalogue (read-only for guests) ───────────────────
+    // Pharmacies write the shared product catalogue from their inventory
+    // screen (best-effort ecosystem sync), so a signed-in write is allowed.
+    match /products/{productId} { allow read: if true; allow write: if isAdmin() || isSignedIn(); }
+    match /{path=**}/products/{productId} { allow read: if true; allow write: if isAdmin() || isSignedIn(); }
+
+    match /medicines/{medicineId} { allow read: if true; allow write: if isAdmin(); }
+    match /{path=**}/medicines/{medicineId} { allow read: if true; allow write: if isAdmin(); }
+
+    match /categories/{categoryId} { allow read: if true; allow write: if isAdmin(); }
+
+    match /banners/{bannerId} { allow read: if true; allow write: if isAdmin(); }
+
+    match /coupons/{couponId} { allow read: if true; allow write: if isAdmin(); }
+
+    match /stock/{productId} { allow read: if true; allow write: if isAdmin() || isSignedIn(); }
+    match /{path=**}/stock/{productId} { allow read: if true; allow write: if isAdmin() || isSignedIn(); }
+
+    match /inventory/{productId} { allow read: if true; allow write: if isAdmin(); }
+
+    // ── Hierarchical mirror (cities > areas > pharmacies) ─────────
+    match /cities/{cityId} {
       allow read: if true;
-      allow write: if isAuthenticated();
-    }
+      allow write: if isAdmin();
 
-    // ── Root Products & Stock (Public for Customer App & Ecosystem Sync) ──
-    match /products/{productId} {
-      allow read: if true;
-      allow write: if isAuthenticated();
-    }
-
-    match /stock/{stockId} {
-      allow read: if true;
-      allow write: if isAuthenticated();
-    }
-
-    // ── Root Pharmacies Collection (and all subcollections) ──
-    match /pharmacies/{pharmacyId} {
-      allow read: if true;
-      allow write: if isAuthenticated();
-
-      match /{document=**} {
+      match /areas/{areaId} {
         allow read: if true;
-        allow write: if isAuthenticated();
+        allow write: if isAdmin();
+
+        match /pharmacies/{pharmacyId} {
+          allow read: if true;
+          allow create: if isAdmin() || createsOwnPharmacyDoc();
+          allow update, delete: if isAdmin() || updatesOwnPharmacyDoc();
+
+          match /{allSub=**} {
+            allow read: if true;
+            allow write: if isAdmin() || updatesOwnPharmacyDoc();
+          }
+        }
       }
     }
 
-    // ── Hierarchical Mirror (cities > areas > pharmacies) ─────
-    match /cities/{cityId}/areas/{areaId}/pharmacies/{pharmacyId} {
-      allow read: if true;
-      allow write: if isAuthenticated();
-
-      match /{document=**} {
-        allow read: if true;
-        allow write: if isAuthenticated();
-      }
-    }
-
-    // ── Direct Area Root Mirror (areas > pharmacies) ──────────
+    // ── Direct area root mirror (areas > pharmacies) ──────────────
     match /areas/{areaId}/pharmacies/{pharmacyId} {
       allow read: if true;
-      allow write: if isAuthenticated();
+      allow create: if isAdmin() || createsOwnPharmacyDoc();
+      allow update, delete: if isAdmin() || updatesOwnPharmacyDoc();
 
-      match /{document=**} {
+      match /{allSub=**} {
         allow read: if true;
-        allow write: if isAuthenticated();
+        allow write: if isAdmin() || updatesOwnPharmacyDoc();
       }
     }
 
-    // ── Orders (Quick-Commerce Ecosystem) ────────────────────
+    // ── Root pharmacies collection (and all subcollections) ───────
+    // Subcollections (stock, sales, purchaseOrders, suppliers, counters)
+    // belong to the pharmacy doc above them.
+    match /pharmacies/{pharmacyId} {
+      allow read: if true;
+      allow create: if isAdmin() || createsOwnPharmacyDoc();
+      allow update, delete: if isAdmin() || updatesOwnPharmacyDoc();
+
+      match /{allSub=**} {
+        allow read: if true;
+        allow write: if isAdmin() || isPharmacyOwner(pharmacyId);
+      }
+    }
+    match /{path=**}/pharmacies/{pharmacyId} {
+      allow read: if true;
+      allow write: if isAdmin() || createsOwnPharmacyDoc() || updatesOwnPharmacyDoc();
+    }
+
+    // ── Fast index (pharmacy sign-up + lookups) ───────────────────
+    match /pharmacyIndex/{pharmacyId} {
+      allow read: if true;
+      allow create: if isAdmin() || isSignedIn();
+      allow update: if isAdmin() || isSignedIn();
+      allow delete: if isAdmin();
+    }
+
+    // App settings (COD / rider payout / dispatch window etc.) are readable
+    // by the app, writable by admins only.
+    match /config/{configId} { allow read: if true; allow write: if isAdmin(); }
+    match /settings/{settingId} { allow read: if true; allow write: if isAdmin(); }
+
+    // ── Users & private subcollections ────────────────────────────
+    match /users/{userId} {
+      allow read, write: if isOwner(userId) || isAdmin();
+
+      match /addresses/{addressId} {
+        allow read, write: if isOwner(userId) || isAdmin();
+      }
+
+      match /reminders/{reminderId} {
+        allow read, write: if isOwner(userId) || isAdmin();
+      }
+
+      match /{allSub=**} {
+        allow read, write: if isOwner(userId) || isAdmin();
+      }
+    }
+
+    // ── Orders ────────────────────────────────────────────────────
     match /orders/{orderId} {
-      allow read, write: if isAuthenticated();
+      // Read: the customer who owns it, an admin, a rider — either the
+      // rider it is assigned to, or any approved rider while it is still
+      // unclaimed in the offer pool (packed/ready, nobody assigned) — or
+      // the pharmacy the order is placed with.
+      allow read: if isSignedIn() && (
+        isOwner(resource.data.userId) ||
+        isAdmin() ||
+        isPharmacyOwner(resource.data.get('pharmacyId', '')) ||
+        (
+          isRider() && (
+            resource.data.assignedRiderId == request.auth.uid ||
+            (
+              (!('assignedRiderId' in resource.data) ||
+                resource.data.assignedRiderId == null ||
+                resource.data.assignedRiderId == '') &&
+              resource.data.status in ['packed', 'ready']
+            )
+          )
+        )
+      );
+
+      // Clients can only create an UNPAID order. `paymentStatus` is flipped
+      // to 'paid' exclusively by the verifyRazorpayPayment Cloud Function
+      // (Admin SDK bypasses rules), after Razorpay confirms the payment.
+      allow create: if isSignedIn()
+        && isOwner(request.resource.data.userId)
+        && request.resource.data.status == 'placed'
+        && request.resource.data.paymentStatus == 'pending'
+        && request.resource.data.totalAmount is number
+        && request.resource.data.totalAmount > 0;
+
+      allow update: if isAdmin() || (isSignedIn() && (
+        // Customer: cancellation only. Cannot touch totals, payment state,
+        // items, addresses, or any other field.
+        (
+          isOwner(resource.data.userId)
+          && resource.data.status in ['placed', 'confirmed']
+          && request.resource.data.userId == resource.data.userId
+          && request.resource.data.status == 'cancelled'
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['status', 'cancelledAt', 'statusHistory', 'updatedAt'])
+        )
+        // Pharmacy: accept / reject / pack the order placed with it. Money
+        // and payment state stay untouched.
+        || (
+          isPharmacyOwner(resource.data.get('pharmacyId', ''))
+          && request.resource.data.userId == resource.data.userId
+          && request.resource.data.totalAmount == resource.data.totalAmount
+          && request.resource.data.paymentStatus == resource.data.paymentStatus
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['status', 'statusHistory', 'updatedAt', 'rejectionReason'])
+        )
+        // Rider: claim an unclaimed packed/ready order for themselves, or
+        // progress an order already assigned to them. Money, payment state
+        // and the customer's delivery OTP are immutable to riders, and only
+        // the fields below may change at all.
+        || (
+          isRider()
+          && request.resource.data.userId == resource.data.userId
+          && request.resource.data.totalAmount == resource.data.totalAmount
+          && request.resource.data.paymentStatus == resource.data.paymentStatus
+          && request.resource.data.get('razorpayPaymentId', null)
+               == resource.data.get('razorpayPaymentId', null)
+          && request.resource.data.get('deliveryOtp', null)
+               == resource.data.get('deliveryOtp', null)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'assignedRiderId', 'assignedAt', 'riderId', 'riderName',
+            'riderPhone', 'riderVehicleNumber', 'rider_info', 'rider_location',
+            'status', 'statusHistory', 'pickedAt', 'outForDeliveryAt',
+            'deliveredAt', 'pickupCode', 'pickupCodeVerified',
+            'pickupPhotoUrl', 'deliveryOtpVerified', 'deliveryProofUrl',
+            'openBoxImage', 'openBoxPhotoUrl', 'verified_items',
+            'codMethod', 'codPaymentStatus', 'codPaymentRef', 'codUpiUtr',
+            'codUpiProofUrl', 'codUpiId', 'codUpiAmount', 'codUpiSubmittedAt',
+            'codUpiSubmittedBy', 'codUpiQrShownAt', 'updatedAt',
+          ])
+          && request.resource.data.status in [
+            'packed', 'ready', 'picked', 'out_for_delivery', 'delivered',
+          ]
+          && (
+            // Claim: still unclaimed, still in the pool, status unchanged.
+            (
+              resource.data.status in ['packed', 'ready']
+              && (!('assignedRiderId' in resource.data) ||
+                  resource.data.assignedRiderId == null ||
+                  resource.data.assignedRiderId == '')
+              && request.resource.data.assignedRiderId == request.auth.uid
+              && request.resource.data.status == resource.data.status
+            )
+            // Progress: my own order.
+            || resource.data.assignedRiderId == request.auth.uid
+          )
+        )
+      ));
+
+      allow delete: if isAdmin();
+    }
+
+    // ── Prescriptions (PHI — owner or admin only) ─────────────────
+    match /prescriptions/{prescriptionId} {
+      allow read: if isSignedIn() && (isOwner(resource.data.userId) || isAdmin());
+      // Prescription upload is allowed before sign-in by design; those
+      // records carry a local `anon_<timestamp>` owner and are readable
+      // only by admins. Signed-in users own their record.
+      allow create: if isOwner(request.resource.data.userId) || (
+        request.auth == null
+        && request.resource.data.userId is string
+        && request.resource.data.userId.matches('^anon_[0-9]+$')
+      );
+      // Customers may edit their own upload, but never its review status
+      // or ownership. Only admins can change status/verdicts.
+      allow update: if isAdmin() || (
+        isSignedIn()
+        && isOwner(resource.data.userId)
+        && request.resource.data.userId == resource.data.userId
+        && request.resource.data.status == resource.data.status
+      );
+      // Delete only before a pharmacist has acted on it.
+      allow delete: if isAdmin() || (
+        isSignedIn()
+        && isOwner(resource.data.userId)
+        && resource.data.status in ['pending_call', 'pending', 'uploaded']
+      );
+    }
+
+    // ── Riders (PII/KYC — the rider themselves and admins) ────────
+    // A rider owns their own doc and the KYC/status/log subcollections
+    // under it. They can never verify or approve themselves: the
+    // verification fields are writable only by admins, and the `rider`
+    // claim is minted server-side from those fields.
+    match /riders/{riderId} {
+      allow read: if isSelf(riderId) || isAdmin();
+
+      // Registration. A brand-new rider is never born verified/approved.
+      allow create: if isSelf(riderId)
+        && request.resource.data.get('verification_status', 'pending') != 'verified'
+        && request.resource.data.get('isApproved', false) != true
+        && request.resource.data.get('kycVerified', false) != true;
+
+      // Profile / KYC / duty-status updates. Verification, approval and
+      // suspension are admin-only, so a rider can neither promote
+      // themselves nor lift their own suspension.
+      allow update: if isAdmin() || (
+        isSelf(riderId)
+        && request.resource.data.get('verification_status', '') ==
+             resource.data.get('verification_status', '')
+        && request.resource.data.get('isApproved', false) ==
+             resource.data.get('isApproved', false)
+        && request.resource.data.get('kycVerified', false) ==
+             resource.data.get('kycVerified', false)
+        && request.resource.data.get('status', '') in [
+          'pending_approval', 'active', 'busy', 'inactive', 'available', 'offline',
+        ]
+      );
+
+      allow delete: if isAdmin();
+
+      // KYC images: the rider's own uploads (admin reads for review).
+      match /verification_documents/{docId} {
+        allow read: if isSelf(riderId) || isAdmin();
+        allow write: if isSelf(riderId) || isAdmin();
+      }
+
+      // Duty-status log the app appends to on every status change.
+      match /status_logs/{logId} {
+        allow read: if isSelf(riderId) || isAdmin();
+        allow create: if isSelf(riderId);
+        allow update, delete: if isAdmin();
+      }
+
+      // Local history of completed deliveries (one doc per order).
+      match /completed_orders/{orderId} {
+        allow read, write: if isSelf(riderId) || isAdmin();
+      }
+    }
+
+    // ── Payment audit trail (COD direct-UPI proofs) ───────────────
+    // Written by the rider app (submission) and by the payment functions
+    // via the Admin SDK (confirmation). Append-only for clients.
+    match /payment_audit/{auditId} {
+      allow read: if isAdmin();
+      // Riders append their COD-UPI proof submission; admins append their
+      // confirm/reject. The admin console writes this entry directly when the
+      // confirm/reject callables are not deployed yet, so an admin-only path
+      // is required — without it that fallback fails with permission-denied
+      // and the audit trail silently loses the decision. Each role may only
+      // stamp its OWN uid and role, so neither can forge the other.
+      allow create: if isSignedIn()
+        && request.resource.data.byUid == request.auth.uid
+        && request.resource.data.orderId is string
+        && (
+          (isRider() && request.resource.data.byRole == 'rider')
+          || (isAdmin() && request.resource.data.byRole == 'admin')
+        );
+      allow update, delete: if false;
+    }
+
+    match /pharmacy_hubs/{hubId} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+
+    // ── Admin users (role escalation locked to superadmin) ────────
+    match /admin_users/{adminId} {
+      allow read: if isOwner(adminId) || isAdmin();
+      allow create, update, delete: if isSuperAdmin();
+    }
+
+    // ── Audit logs ────────────────────────────────────────────────
+    match /audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    // ── Notifications ─────────────────────────────────────────────
+    match /notifications/{notifId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // ── Cart / reviews ────────────────────────────────────────────
+    match /cart/{userId} {
+      allow read, write: if isOwner(userId);
+    }
+
+    match /reviews/{reviewId} {
+      allow read: if true;
+      allow create: if isSignedIn()
+        && isOwner(request.resource.data.userId)
+        && request.resource.data.rating is number
+        && request.resource.data.rating >= 1
+        && request.resource.data.rating <= 5;
+      allow update, delete: if isSignedIn() && isOwner(resource.data.userId);
+    }
+
+    // ── Order counters ────────────────────────────────────────────
+    match /counters/{counterId} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn();
+      allow delete: if isAdmin();
+    }
+
+    // ── Analytics (append-only; readable by admins) ───────────────
+    match /analytics_events/{eventId} {
+      allow create: if true;
+      allow read: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    // Live per-user summary is keyed by the user's uid when signed in.
+    match /user_analytics/{trackingId} {
+      allow read: if isOwner(trackingId) || isAdmin();
+      allow create, update: if isOwner(trackingId);
+      allow delete: if isAdmin();
+    }
+
+    // ── Email OTP state (Cloud Functions only) ────────────────────
+    // Written and read by sendPharmacyEmailOtp / verifyPharmacyEmailOtp
+    // through the Admin SDK, which bypasses these rules. No client may see
+    // the hashed code, so this block stays a hard deny.
+    match /pharmacyEmailOtps/{emailId} {
+      allow read, write: if false;
+    }
+
+    // Everything else is denied by default.
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

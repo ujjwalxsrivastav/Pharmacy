@@ -1,0 +1,294 @@
+'use strict';
+
+/**
+ * Klinixy pharmacy — email OTP for pharmacy sign-up.
+ *
+ * WHY A FUNCTION: the Resend API key is a secret. It can never live in the
+ * Flutter app (a web build would ship it to every visitor), so the app asks
+ * this callable to send the code, and asks it again to check the code.
+ *
+ * CONTRACT
+ *   * One 6-digit code per email, valid 10 minutes, single use.
+ *   * A code can be requested again after 60 seconds, and at most 8 times
+ *     per email per rolling 24 hours.
+ *   * 5 wrong tries burn the code — the user must request a new one.
+ *   * The code is stored only as a salted SHA-256 hash, in
+ *     `pharmacyEmailOtps/{sha256(email)}`. No Firestore rule matches that
+ *     collection, so no client can read or write it; only this function
+ *     (Admin SDK, which bypasses rules) touches it.
+ *   * No secret, no code and no full email address is ever logged.
+ *
+ * DEPLOY (this repo, separate codebase so it cannot delete the shared
+ * `default` functions that the customer and rider apps deploy):
+ *   firebase functions:secrets:set RESEND_API_KEY   # already set for welcome mail
+ *   firebase deploy --only functions:pharmacy
+ */
+
+const crypto = require('crypto');
+const {onCall, HttpsError} = require('firebase-functions/v2/https');
+const {defineSecret} = require('firebase-functions/params');
+const {logger} = require('firebase-functions');
+const admin = require('firebase-admin');
+
+admin.initializeApp();
+const db = admin.firestore();
+
+const REGION = 'us-central1';
+const RESEND_API_KEY = defineSecret('RESEND_API_KEY');
+
+const OTP_COLLECTION = 'pharmacyEmailOtps';
+const CODE_TTL_MS = 10 * 60 * 1000;
+const RESEND_COOLDOWN_MS = 60 * 1000;
+const MAX_ATTEMPTS = 5;
+const MAX_SENDS_PER_DAY = 8;
+
+const RESEND_ENDPOINT = 'https://api.resend.com/emails';
+const DEFAULT_FROM = 'Klinixy <support@klinixy.com>';
+const SUPPORT_EMAIL = 'support@klinixy.com';
+
+function normalizeEmail(raw) {
+  const email = String(raw ?? '').trim().toLowerCase();
+  if (email.length === 0 || email.length > 254) return null;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return null;
+  return email;
+}
+
+function maskEmail(email) {
+  const [name, domain] = email.split('@');
+  const head = name.slice(0, 2);
+  return `${head}***@${domain ?? ''}`;
+}
+
+function docIdFor(email) {
+  return crypto.createHash('sha256').update(email).digest('hex');
+}
+
+function hashCode(salt, email, code) {
+  return crypto
+    .createHash('sha256')
+    .update(`${salt}|${email}|${code}`)
+    .digest('hex');
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+function buildOtpEmail({code}) {
+  const subject = 'Your Klinixy pharmacy verification code';
+  const text = [
+    'Verify your pharmacy email',
+    '',
+    `Your Klinixy verification code is: ${code}`,
+    '',
+    'The code is valid for 10 minutes and works once.',
+    'If you did not ask for this code, ignore this email.',
+    '',
+    `Need help? ${SUPPORT_EMAIL}`,
+    '',
+    '— Team Klinixy',
+  ].join('\n');
+
+  const html = `<!doctype html>
+<html>
+  <body style="margin:0;padding:24px;background:#f5f7fa;font-family:Arial,Helvetica,sans-serif;color:#1f2937;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:10px;">
+      <tr>
+        <td style="padding:24px;">
+          <div style="font-size:18px;font-weight:700;color:#0f766e;">Klinixy</div>
+          <p style="font-size:15px;line-height:1.6;margin:16px 0 0;">Verify your pharmacy email</p>
+          <p style="font-size:13px;line-height:1.6;margin:8px 0 0;color:#4b5563;">Enter this code in the app:</p>
+          <div style="font-size:30px;font-weight:700;letter-spacing:8px;color:#0f766e;margin:16px 0;padding:12px;background:#f0fdfa;border-radius:8px;text-align:center;">${escapeHtml(code)}</div>
+          <p style="font-size:13px;line-height:1.6;margin:8px 0 0;color:#4b5563;">
+            The code is valid for 10 minutes and works once.
+            If you did not ask for this code, ignore this email.
+          </p>
+          <p style="font-size:13px;line-height:1.6;margin:16px 0 0;color:#4b5563;">
+            Need help? <a href="mailto:${SUPPORT_EMAIL}" style="color:#0f766e;">${SUPPORT_EMAIL}</a>
+          </p>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>`;
+
+  return {subject, html, text};
+}
+
+async function sendResendEmail({apiKey, to, code}) {
+  const {subject, html, text} = buildOtpEmail({code});
+  let response;
+  let body = {};
+  try {
+    response = await fetch(RESEND_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: process.env.PHARMACY_EMAIL_FROM || DEFAULT_FROM,
+        to: [to],
+        subject,
+        html,
+        text,
+      }),
+    });
+    body = await response.json().catch(() => ({}));
+  } catch (_) {
+    return {sent: false, error: 'network error'};
+  }
+  if (!response.ok) {
+    return {sent: false, error: String(body?.message ?? `HTTP ${response.status}`).slice(0, 200)};
+  }
+  return {sent: true};
+}
+
+exports.sendPharmacyEmailOtp = onCall(
+  {region: REGION, secrets: [RESEND_API_KEY], timeoutSeconds: 30},
+  async request => {
+    const email = normalizeEmail(request.data?.email);
+    if (!email) {
+      throw new HttpsError('invalid-argument', 'Enter a valid email address.');
+    }
+
+    const ref = db.collection(OTP_COLLECTION).doc(docIdFor(email));
+    const snap = await ref.get();
+    const data = snap.exists ? snap.data() ?? {} : {};
+    const now = Date.now();
+
+    const lastSentMs = data.lastSentAt?.toMillis?.() ?? 0;
+    if (now - lastSentMs < RESEND_COOLDOWN_MS) {
+      throw new HttpsError(
+        'resource-exhausted',
+        'Wait a minute before requesting a new code.',
+      );
+    }
+
+    const windowStartMs = data.sendWindowStart?.toMillis?.() ?? 0;
+    let sendCount = Number(data.sendCount ?? 0);
+    if (now - windowStartMs > 24 * 60 * 60 * 1000) sendCount = 0;
+    if (sendCount >= MAX_SENDS_PER_DAY) {
+      throw new HttpsError(
+        'resource-exhausted',
+        'Too many codes requested for this email today. Try again tomorrow.',
+      );
+    }
+
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    const salt = crypto.randomBytes(16).toString('hex');
+
+    const result = await sendResendEmail({
+      apiKey: RESEND_API_KEY.value(),
+      to: email,
+      code,
+    });
+    if (!result.sent) {
+      logger.error(`[pharmacy-otp] send failed for ${maskEmail(email)}: ${result.error}`);
+      throw new HttpsError('internal', 'Could not send the email. Try again.');
+    }
+
+    await ref.set(
+      {
+        email,
+        codeHash: hashCode(salt, email, code),
+        salt,
+        attempts: 0,
+        expiresAt: admin.firestore.Timestamp.fromMillis(now + CODE_TTL_MS),
+        lastSentAt: admin.firestore.Timestamp.fromMillis(now),
+        sendWindowStart:
+          sendCount === 0
+            ? admin.firestore.Timestamp.fromMillis(now)
+            : data.sendWindowStart ?? admin.firestore.Timestamp.fromMillis(now),
+        sendCount: sendCount + 1,
+        verifiedAt: admin.firestore.FieldValue.delete(),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      {merge: true},
+    );
+
+    logger.info(`[pharmacy-otp] code sent to ${maskEmail(email)}`);
+    return {ok: true, expiresInSeconds: Math.round(CODE_TTL_MS / 1000)};
+  },
+);
+
+exports.verifyPharmacyEmailOtp = onCall(
+  {region: REGION, timeoutSeconds: 30},
+  async request => {
+    const email = normalizeEmail(request.data?.email);
+    const code = String(request.data?.code ?? '').trim();
+
+    if (!email) {
+      throw new HttpsError('invalid-argument', 'Enter a valid email address.');
+    }
+    if (!/^\d{6}$/.test(code)) {
+      throw new HttpsError('invalid-argument', 'Enter the 6-digit code.');
+    }
+
+    const ref = db.collection(OTP_COLLECTION).doc(docIdFor(email));
+    const snap = await ref.get();
+    if (!snap.exists) {
+      throw new HttpsError('failed-precondition', 'Request a new code.');
+    }
+
+    const data = snap.data() ?? {};
+    if (!data.codeHash) {
+      throw new HttpsError('failed-precondition', 'Request a new code.');
+    }
+
+    const expiresMs = data.expiresAt?.toMillis?.() ?? 0;
+    if (Date.now() > expiresMs) {
+      throw new HttpsError(
+        'failed-precondition',
+        'This code expired. Request a new one.',
+      );
+    }
+
+    const attempts = Number(data.attempts ?? 0);
+    if (attempts >= MAX_ATTEMPTS) {
+      throw new HttpsError(
+        'resource-exhausted',
+        'Too many wrong tries. Request a new code.',
+      );
+    }
+
+    const expected = String(data.codeHash);
+    const actual = hashCode(String(data.salt ?? ''), email, code);
+    const matches =
+      expected.length === actual.length &&
+      crypto.timingSafeEqual(
+        Buffer.from(expected, 'hex'),
+        Buffer.from(actual, 'hex'),
+      );
+
+    if (!matches) {
+      await ref.set(
+        {
+          attempts: attempts + 1,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        },
+        {merge: true},
+      );
+      throw new HttpsError('invalid-argument', 'Incorrect code.');
+    }
+
+    await ref.set(
+      {
+        verifiedAt: admin.firestore.FieldValue.serverTimestamp(),
+        codeHash: admin.firestore.FieldValue.delete(),
+        salt: admin.firestore.FieldValue.delete(),
+        attempts: 0,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      {merge: true},
+    );
+
+    logger.info(`[pharmacy-otp] verified ${maskEmail(email)}`);
+    return {ok: true, verified: true, email};
+  },
+);

@@ -1,8 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../theme/app_theme.dart';
 import '../services/auth_service.dart';
+import '../services/email_otp_service.dart';
+import '../utils/india_locations.dart';
 
 class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({super.key});
@@ -25,9 +29,22 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
 
   // sign-up only
   final _pharmacyNameCtrl = TextEditingController();
-  final _handlerNameCtrl = TextEditingController();
-  final _cityCtrl = TextEditingController();
-  final _areaCtrl = TextEditingController();
+  final _ownerNameCtrl = TextEditingController();
+  final _phoneCtrl = TextEditingController();
+  final _pincodeCtrl = TextEditingController();
+  final _otpCtrl = TextEditingController();
+  String? _state;
+  String? _city;
+  String? _area;
+
+  // email OTP
+  bool _otpSent = false;
+  bool _emailVerified = false;
+  bool _sendingOtp = false;
+  bool _verifyingOtp = false;
+  String _verifiedEmail = '';
+  Timer? _resendTimer;
+  int _resendSeconds = 0;
 
   bool _obscure = true;
   bool _isLoading = false;
@@ -38,6 +55,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
   @override
   void initState() {
     super.initState();
+    _emailCtrl.addListener(_onEmailChanged);
     _animCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 350),
@@ -49,13 +67,16 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
 
   @override
   void dispose() {
+    _emailCtrl.removeListener(_onEmailChanged);
+    _resendTimer?.cancel();
     _animCtrl.dispose();
     _emailCtrl.dispose();
     _passCtrl.dispose();
     _pharmacyNameCtrl.dispose();
-    _handlerNameCtrl.dispose();
-    _cityCtrl.dispose();
-    _areaCtrl.dispose();
+    _ownerNameCtrl.dispose();
+    _phoneCtrl.dispose();
+    _pincodeCtrl.dispose();
+    _otpCtrl.dispose();
     super.dispose();
   }
 
@@ -110,73 +131,185 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                       _label('Pharmacy Name', colors),
                       _field(
                         controller: _pharmacyNameCtrl,
-                        hint: 'e.g. Al-Shifa Pharmacy',
+                        hint: 'Enter pharmacy name',
                         icon: Icons.local_pharmacy_outlined,
                         validator: (v) =>
                             v!.trim().isEmpty ? 'Required' : null,
                       ),
                       const SizedBox(height: 14),
-                      _label('Handler Name', colors),
+                      _label('Owner Name', colors),
                       _field(
-                        controller: _handlerNameCtrl,
-                        hint: 'e.g. Ahmed Khan',
+                        controller: _ownerNameCtrl,
+                        hint: 'Enter owner full name',
                         icon: Icons.person_outline_rounded,
                         validator: (v) =>
                             v!.trim().isEmpty ? 'Required' : null,
                       ),
                       const SizedBox(height: 14),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                _label('City', colors),
-                                _field(
-                                  controller: _cityCtrl,
-                                  hint: 'e.g. Karachi',
-                                  icon: Icons.location_city_outlined,
-                                  validator: (v) =>
-                                      v!.trim().isEmpty ? 'Required' : null,
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                _label('Area', colors),
-                                _field(
-                                  controller: _areaCtrl,
-                                  hint: 'e.g. Gulshan',
-                                  icon: Icons.map_outlined,
-                                  validator: (v) =>
-                                      v!.trim().isEmpty ? 'Required' : null,
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
+                      _label('Mobile Number', colors),
+                      _field(
+                        controller: _phoneCtrl,
+                        hint: '10-digit mobile number',
+                        icon: Icons.phone_outlined,
+                        keyboardType: TextInputType.phone,
+                        validator: (v) {
+                          final phone = v!.trim();
+                          if (phone.isEmpty) return 'Required';
+                          if (!RegExp(r'^[6-9]\d{9}$').hasMatch(phone)) {
+                            return 'Enter a valid 10-digit mobile number';
+                          }
+                          return null;
+                        },
                       ),
                       const SizedBox(height: 14),
                     ],
 
-                    // ── Shared Fields ─────────────────────────────────────
+                    // ── Email + OTP ───────────────────────────────────────
                     _label('Email', colors),
-                    _field(
-                      controller: _emailCtrl,
-                      hint: 'pharmacy@email.com',
-                      icon: Icons.email_outlined,
-                      keyboardType: TextInputType.emailAddress,
-                      validator: (v) {
-                        if (v!.trim().isEmpty) return 'Required';
-                        if (!v.contains('@')) return 'Invalid email';
-                        return null;
-                      },
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          child: _field(
+                            controller: _emailCtrl,
+                            hint: 'pharmacy@email.com',
+                            icon: Icons.email_outlined,
+                            keyboardType: TextInputType.emailAddress,
+                            validator: _validateEmail,
+                          ),
+                        ),
+                        if (_isSignUp) ...[
+                          const SizedBox(width: 8),
+                          SizedBox(
+                            height: 52,
+                            child: ElevatedButton(
+                              onPressed: (_emailVerified || _sendingOtp)
+                                  ? null
+                                  : _sendOtp,
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: _emailVerified
+                                    ? AppColors.success
+                                    : AppColors.primary,
+                                disabledBackgroundColor: _emailVerified
+                                    ? AppColors.success
+                                    : colors.surfaceLight,
+                                disabledForegroundColor: _emailVerified
+                                    ? Colors.white
+                                    : colors.textHint,
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 16),
+                              ),
+                              child: _sendingOtp
+                                  ? const SizedBox(
+                                      height: 18,
+                                      width: 18,
+                                      child: CircularProgressIndicator(
+                                          strokeWidth: 2, color: Colors.white),
+                                    )
+                                  : Text(
+                                      _emailVerified ? 'Verified' : 'Verify',
+                                      style: GoogleFonts.inter(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w700),
+                                    ),
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
+                    if (_isSignUp) ...[
+                      if (_emailVerified) ...[
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            const Icon(Icons.verified_rounded,
+                                size: 16, color: AppColors.success),
+                            const SizedBox(width: 6),
+                            Text(
+                              'Email verified',
+                              style: GoogleFonts.inter(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: AppColors.success),
+                            ),
+                          ],
+                        ),
+                      ] else if (_otpSent) ...[
+                        const SizedBox(height: 12),
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              child: TextFormField(
+                                controller: _otpCtrl,
+                                keyboardType: TextInputType.number,
+                                maxLength: 6,
+                                style: GoogleFonts.inter(
+                                    color: colors.textPrimary,
+                                    letterSpacing: 6,
+                                    fontWeight: FontWeight.w700),
+                                decoration: const InputDecoration(
+                                  prefixIcon: Icon(Icons.password_rounded),
+                                  hintText: '6-digit code',
+                                  counterText: '',
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            SizedBox(
+                              height: 52,
+                              child: ElevatedButton(
+                                onPressed: _verifyingOtp ? null : _verifyOtp,
+                                child: _verifyingOtp
+                                    ? const SizedBox(
+                                        height: 18,
+                                        width: 18,
+                                        child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color: Colors.white),
+                                      )
+                                    : Text(
+                                        'Confirm',
+                                        style: GoogleFonts.inter(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w700),
+                                      ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: _resendSeconds > 0
+                              ? Text(
+                                  'Resend code in ${_resendSeconds}s',
+                                  style: GoogleFonts.inter(
+                                      fontSize: 12,
+                                      color: colors.textSecondary),
+                                )
+                              : TextButton(
+                                  onPressed: _sendingOtp ? null : _resendOtp,
+                                  style: TextButton.styleFrom(
+                                    padding: EdgeInsets.zero,
+                                    minimumSize: Size.zero,
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                  ),
+                                  child: Text(
+                                    'Resend code',
+                                    style: GoogleFonts.inter(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: AppColors.primary),
+                                  ),
+                                ),
+                        ),
+                      ],
+                    ],
                     const SizedBox(height: 14),
+
+                    // ── Password ──────────────────────────────────────────
                     _label('Password', colors),
                     TextFormField(
                       controller: _passCtrl,
@@ -184,7 +317,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                       style: GoogleFonts.inter(color: colors.textPrimary),
                       decoration: InputDecoration(
                         prefixIcon: const Icon(Icons.lock_outlined),
-                        hintText: '••••••••',
+                        hintText: 'At least 6 characters',
                         suffixIcon: IconButton(
                           icon: Icon(_obscure
                               ? Icons.visibility_outlined
@@ -201,6 +334,65 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                         return null;
                       },
                     ),
+
+                    // ── Address of the pharmacy (sign-up only) ────────────
+                    if (_isSignUp) ...[
+                      const SizedBox(height: 14),
+                      _label('State', colors),
+                      _dropdown(
+                        value: _state,
+                        hint: 'Select state',
+                        icon: Icons.map_outlined,
+                        items: IndiaLocations.states,
+                        onChanged: (v) => setState(() {
+                          _state = v;
+                          _city = null;
+                          _area = null;
+                        }),
+                      ),
+                      const SizedBox(height: 14),
+                      _label('City', colors),
+                      _dropdown(
+                        value: _city,
+                        hint: _state == null
+                            ? 'Select state first'
+                            : 'Select city',
+                        icon: Icons.location_city_outlined,
+                        items: IndiaLocations.citiesFor(_state),
+                        onChanged: (v) => setState(() {
+                          _city = v;
+                          _area = null;
+                        }),
+                      ),
+                      const SizedBox(height: 14),
+                      _label('Area', colors),
+                      _dropdown(
+                        value: _area,
+                        hint: _city == null
+                            ? 'Select city first'
+                            : 'Select area',
+                        icon: Icons.place_outlined,
+                        items: IndiaLocations.areasFor(_city),
+                        onChanged: (v) => setState(() => _area = v),
+                      ),
+                      const SizedBox(height: 14),
+                      _label('Pincode', colors),
+                      _field(
+                        controller: _pincodeCtrl,
+                        hint: '6-digit pincode',
+                        icon: Icons.pin_drop_outlined,
+                        keyboardType: TextInputType.number,
+                        validator: (v) {
+                          final pin = v!.trim();
+                          if (pin.isEmpty) return 'Required';
+                          if (!RegExp(r'^\d{6}$').hasMatch(pin)) {
+                            return 'Enter a valid 6-digit pincode';
+                          }
+                          return null;
+                        },
+                      ),
+                    ],
+
                     if (!_isSignUp) ...[
                       const SizedBox(height: 8),
                       Align(
@@ -312,8 +504,148 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
     );
   }
 
+  Widget _dropdown({
+    required String? value,
+    required String hint,
+    required IconData icon,
+    required List<String> items,
+    required ValueChanged<String?> onChanged,
+  }) {
+    return DropdownButtonFormField<String>(
+      initialValue: value,
+      isExpanded: true,
+      hint: Text(hint),
+      decoration: InputDecoration(
+        prefixIcon: Icon(icon),
+      ),
+      items: items
+          .map((item) => DropdownMenuItem<String>(
+                value: item,
+                child: Text(item, overflow: TextOverflow.ellipsis),
+              ))
+          .toList(),
+      onChanged: onChanged,
+      validator: (v) => v == null ? 'Required' : null,
+    );
+  }
+
+  String? _validateEmail(String? value) {
+    final email = value!.trim();
+    if (email.isEmpty) return 'Required';
+    if (!RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(email)) {
+      return 'Invalid email';
+    }
+    return null;
+  }
+
+  void _onEmailChanged() {
+    if (!_isSignUp) return;
+    final email = _emailCtrl.text.trim().toLowerCase();
+    if (_emailVerified && email != _verifiedEmail) {
+      setState(() {
+        _emailVerified = false;
+        _verifiedEmail = '';
+        _otpSent = false;
+        _otpCtrl.clear();
+      });
+    }
+  }
+
+  void _snack(String message, {Color? color}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(message),
+      backgroundColor: color ?? AppColors.error,
+    ));
+  }
+
+  void _startResendTimer() {
+    _resendTimer?.cancel();
+    _resendSeconds = 60;
+    _resendTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      setState(() {
+        _resendSeconds--;
+        if (_resendSeconds <= 0) timer.cancel();
+      });
+    });
+  }
+
+  Future<void> _sendOtp() async {
+    final email = _emailCtrl.text.trim();
+    final error = _validateEmail(email);
+    if (error != null) {
+      _snack(error);
+      return;
+    }
+
+    setState(() => _sendingOtp = true);
+    try {
+      await ref.read(emailOtpServiceProvider).sendOtp(email);
+      if (!mounted) return;
+      setState(() {
+        _otpSent = true;
+        _emailVerified = false;
+        _otpCtrl.clear();
+        _startResendTimer();
+      });
+      _snack('Verification code sent to $email. Check your inbox.',
+          color: AppColors.success);
+    } on EmailOtpException catch (e) {
+      _snack(e.message);
+    } finally {
+      if (mounted) setState(() => _sendingOtp = false);
+    }
+  }
+
+  Future<void> _resendOtp() async {
+    setState(() {
+      _otpSent = false;
+      _otpCtrl.clear();
+    });
+    await _sendOtp();
+  }
+
+  Future<void> _verifyOtp() async {
+    final email = _emailCtrl.text.trim();
+    final code = _otpCtrl.text.trim();
+    if (!RegExp(r'^\d{6}$').hasMatch(code)) {
+      _snack('Enter the 6-digit code from the email.');
+      return;
+    }
+
+    setState(() => _verifyingOtp = true);
+    try {
+      await ref
+          .read(emailOtpServiceProvider)
+          .verifyOtp(email: email, code: code);
+      if (!mounted) return;
+      setState(() {
+        _emailVerified = true;
+        _verifiedEmail = email.toLowerCase();
+        _otpSent = false;
+        _resendTimer?.cancel();
+        _resendSeconds = 0;
+      });
+      _snack('Email verified.', color: AppColors.success);
+    } on EmailOtpException catch (e) {
+      _snack(e.message);
+    } finally {
+      if (mounted) setState(() => _verifyingOtp = false);
+    }
+  }
+
   Future<void> _submit() async {
     if (!_formKey.currentState!.validate()) return;
+
+    if (_isSignUp && !_emailVerified) {
+      _snack('Verify your email before you register.');
+      return;
+    }
+
     setState(() => _isLoading = true);
     try {
       if (_isSignUp) {
@@ -321,9 +653,12 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
               email: _emailCtrl.text,
               password: _passCtrl.text,
               pharmacyName: _pharmacyNameCtrl.text,
-              handlerName: _handlerNameCtrl.text,
-              city: _cityCtrl.text,
-              area: _areaCtrl.text,
+              handlerName: _ownerNameCtrl.text,
+              phone: _phoneCtrl.text,
+              state: _state!,
+              pincode: _pincodeCtrl.text,
+              city: _city!,
+              area: _area!,
             );
       } else {
         await ref.read(authServiceProvider).signIn(
@@ -332,12 +667,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
             );
       }
     } on Exception catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(_friendlyError(e.toString())),
-          backgroundColor: AppColors.error,
-        ));
-      }
+      _snack(_friendlyError(e.toString()));
     }
     if (mounted) setState(() => _isLoading = false);
   }

@@ -25,6 +25,9 @@ class AuthService {
     required String password,
     required String pharmacyName,
     required String handlerName,
+    required String phone,
+    required String state,
+    required String pincode,
     required String city,
     required String area,
   }) async {
@@ -45,15 +48,23 @@ class AuthService {
       email: email.trim(),
       pharmacyName: pharmacyName.trim(),
       handlerName: handlerName.trim(),
+      phone: phone.trim(),
+      state: state.trim(),
+      pincode: pincode.trim(),
       city: city.trim(),
       area: area.trim(),
     );
 
     final batch = _db.batch();
+    final profileMap = <String, dynamic>{
+      ...profile.toMap(),
+      'emailVerified': true,
+      'emailVerifiedAt': Timestamp.now(),
+    };
 
     // 1. Root pharmacies doc: pharmacies/{pharmacySlug} (clean, human-readable name slug)
     final rootRef = _db.collection('pharmacies').doc(pharmacyDocId);
-    batch.set(rootRef, profile.toMap(), SetOptions(merge: true));
+    batch.set(rootRef, profileMap, SetOptions(merge: true));
 
     // 2. Hierarchical doc: cities/{city}/areas/{area}/pharmacies/{pharmacySlug}
     final nestedRef = _db
@@ -63,7 +74,7 @@ class AuthService {
         .doc(areaKey)
         .collection('pharmacies')
         .doc(pharmacyDocId);
-    batch.set(nestedRef, profile.toMap(), SetOptions(merge: true));
+    batch.set(nestedRef, profileMap, SetOptions(merge: true));
 
     // 2b. Hierarchical exact case (e.g. Selaqui)
     if (area.trim() != areaKey) {
@@ -74,7 +85,7 @@ class AuthService {
           .doc(area.trim())
           .collection('pharmacies')
           .doc(pharmacyDocId);
-      batch.set(exactNestedRef, profile.toMap(), SetOptions(merge: true));
+      batch.set(exactNestedRef, profileMap, SetOptions(merge: true));
     }
 
     // 2c. Root areas collection (e.g. areas/Selaqui/pharmacies/slug)
@@ -83,7 +94,7 @@ class AuthService {
         .doc(area.trim())
         .collection('pharmacies')
         .doc(pharmacyDocId);
-    batch.set(areaRootRef, profile.toMap(), SetOptions(merge: true));
+    batch.set(areaRootRef, profileMap, SetOptions(merge: true));
 
     // 3. Fast index doc
     final indexRef = _db.collection('pharmacyIndex').doc(pharmacyDocId);
@@ -94,6 +105,9 @@ class AuthService {
       'name': pharmacyName.trim(),
       'ownerName': handlerName.trim(),
       'email': email.trim(),
+      'phone': phone.trim(),
+      'state': state.trim(),
+      'pincode': pincode.trim(),
       'ownerUid': uid,
     });
     batch.set(_db.collection('pharmacyIndex').doc(uid), {
@@ -101,6 +115,7 @@ class AuthService {
       'pharmacyId': pharmacyDocId,
       'name': pharmacyName.trim(),
       'email': email.trim(),
+      'phone': phone.trim(),
     });
 
     // 4. Canonical user identity record: users/{uid}
@@ -111,6 +126,10 @@ class AuthService {
       'cityId': cityKey,
       'areaId': areaKey,
       'email': email.trim(),
+      'emailVerified': true,
+      'phone': phone.trim(),
+      'state': state.trim(),
+      'pincode': pincode.trim(),
       'pharmacyName': pharmacyName.trim(),
       'createdAt': Timestamp.now(),
       'updatedAt': Timestamp.now(),
