@@ -45,6 +45,15 @@ class DatabaseService {
 
   String get pharmacyId => location.docId;
 
+  /// Id of this pharmacy's copy of a medicine in the customer `products`
+  /// collection.
+  ///
+  /// Catalogue medicine ids are shared by every pharmacy, so a plain
+  /// `products/{medicineId}` document let the last pharmacy to edit overwrite
+  /// the other pharmacies' copy (wrong name, price and stock). Prefixing the
+  /// pharmacy id gives each pharmacy exactly one snapshot per medicine.
+  String productSnapshotId(String medicineId) => '${location.docId}_$medicineId';
+
   DocumentReference get _rootPharmacyRef =>
       _db.collection('pharmacies').doc(location.docId);
 
@@ -228,8 +237,12 @@ class DatabaseService {
         slug: slug,
       );
 
-      // Single write to products collection for Klinixy customer search
-      await _db.collection('products').doc(docId).set(payload, SetOptions(merge: true));
+      // Single write to products collection for Klinixy customer search.
+      // One document per pharmacy, so no pharmacy can overwrite another.
+      await _db
+          .collection('products')
+          .doc(productSnapshotId(docId))
+          .set(payload, SetOptions(merge: true));
     } catch (_) {}
   }
 
@@ -360,20 +373,34 @@ class DatabaseService {
   }
 
   Future<void> updateMedicine(String id, Map<String, dynamic> data) async {
+    final payload = Map<String, dynamic>.from(data);
+    // Keep the stock aliases the customer app reads in step with `stock`.
+    if (payload['stock'] is int) {
+      final stock = payload['stock'] as int;
+      payload['stockCount'] = stock;
+      payload['quantity'] = stock;
+      payload['inStock'] = stock > 0;
+      payload['available'] = stock > 0;
+    }
+
     // 1. Primary write
-    await _rootPharmacyRef.collection('stock').doc(id).set(data, SetOptions(merge: true));
+    await _rootPharmacyRef.collection('stock').doc(id).set(payload, SetOptions(merge: true));
 
     // 2. Nested mirror
     if (_nestedPharmacyRef.path != _rootPharmacyRef.path) {
       _nestedPharmacyRef
           .collection('stock')
           .doc(id)
-          .set(data, SetOptions(merge: true))
+          .set(payload, SetOptions(merge: true))
           .catchError((_) {});
     }
 
-    // 3. Product catalog update (no .get() read needed!)
-    _db.collection('products').doc(id).set(data, SetOptions(merge: true)).catchError((_) {});
+    // 3. Product catalog update (this pharmacy's own snapshot only)
+    _db
+        .collection('products')
+        .doc(productSnapshotId(id))
+        .set({...payload, 'pharmacyId': location.docId}, SetOptions(merge: true))
+        .catchError((_) {});
   }
 
   Future<void> deleteMedicine(String id) async {
@@ -385,8 +412,8 @@ class DatabaseService {
       _nestedPharmacyRef.collection('stock').doc(id).delete().catchError((_) {});
     }
 
-    // 3. Product catalog delete
-    _db.collection('products').doc(id).delete().catchError((_) {});
+    // 3. Product catalog delete (this pharmacy's own snapshot only)
+    _db.collection('products').doc(productSnapshotId(id)).delete().catchError((_) {});
   }
 
   Future<void> adjustStock(String medicineId, int delta) async {
@@ -407,8 +434,12 @@ class DatabaseService {
           .catchError((_) {});
     }
 
-    // 3. Product catalog update
-    _db.collection('products').doc(medicineId).set(updateData, SetOptions(merge: true)).catchError((_) {});
+    // 3. Product catalog update (this pharmacy's own snapshot only)
+    _db
+        .collection('products')
+        .doc(productSnapshotId(medicineId))
+        .set({...updateData, 'pharmacyId': location.docId}, SetOptions(merge: true))
+        .catchError((_) {});
   }
 
   Future<void> decrementStock(String medicineId, int quantity) async {
@@ -502,9 +533,10 @@ class DatabaseService {
 
         final ecoDelta = {
           'stock': FieldValue.increment(-item.quantity),
+          'pharmacyId': location.docId,
           'updatedAt': FieldValue.serverTimestamp(),
         };
-        transaction.set(_db.collection('products').doc(item.medicineId), ecoDelta, SetOptions(merge: true));
+        transaction.set(_db.collection('products').doc(productSnapshotId(item.medicineId)), ecoDelta, SetOptions(merge: true));
       }
 
       // 5. Create Sale document in root & nested
@@ -733,9 +765,10 @@ class DatabaseService {
           'batchNo': item.batchNo,
           'expiryDate': Timestamp.fromDate(item.expiryDate),
           'costPrice': item.unitCost,
+          'pharmacyId': location.docId,
           'updatedAt': FieldValue.serverTimestamp(),
         };
-        transaction.set(_db.collection('products').doc(item.medicineId), ecoInc, SetOptions(merge: true));
+        transaction.set(_db.collection('products').doc(productSnapshotId(item.medicineId)), ecoInc, SetOptions(merge: true));
       }
 
       // Mark PO as received
@@ -786,9 +819,10 @@ class DatabaseService {
         final ecoInc = {
           'stock': FieldValue.increment(item.quantity),
           'inStock': true,
+          'pharmacyId': location.docId,
           'updatedAt': FieldValue.serverTimestamp(),
         };
-        transaction.set(_db.collection('products').doc(item.medicineId), ecoInc, SetOptions(merge: true));
+        transaction.set(_db.collection('products').doc(productSnapshotId(item.medicineId)), ecoInc, SetOptions(merge: true));
       }
 
       // 2. Create negative sale record for audit reconciliation
