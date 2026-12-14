@@ -559,9 +559,29 @@ service cloud.firestore {
     }
 
     // ── Notifications ─────────────────────────────────────────────
+    // The in-app inbox. Every row belongs to exactly one user, so reads are
+    // owner-only: a document is visible only to the uid in its `userId`
+    // field (admins keep full access).
+    //
+    // The customer app WRITES here for real events — order placed / status
+    // changed, refill running low, foreground FCM message — and marks rows
+    // read. Without these rules those writes were silently denied and the
+    // inbox stayed empty. A client may create a row only for itself, may
+    // only flip `isRead` afterwards, and may delete only its own rows.
+    // (`resource == null` covers the existence probe in
+    // NotificationRepository.createIfAbsent() before a first create.)
     match /notifications/{notifId} {
-      allow read: if true;
-      allow write: if isAdmin();
+      allow read: if isAdmin() ||
+        (isSignedIn() && (resource == null || isOwner(resource.data.userId)));
+      allow create: if isAdmin() ||
+        (isSignedIn() &&
+          request.resource.data.userId == request.auth.uid &&
+          request.resource.data.keys().hasAll(['userId', 'type', 'title', 'body']));
+      allow update: if isAdmin() ||
+        (isSignedIn() &&
+          isOwner(resource.data.userId) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead']));
+      allow delete: if isAdmin() || (isSignedIn() && isOwner(resource.data.userId));
     }
 
     // ── Cart / reviews ────────────────────────────────────────────
