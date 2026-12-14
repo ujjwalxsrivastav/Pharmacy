@@ -5,7 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'firebase_options.dart';
 import 'providers/providers.dart';
 import 'services/auth_service.dart';
-import 'screens/email_verification_required_screen.dart';
+import 'screens/account_status_screen.dart';
 import 'screens/home_shell.dart';
 import 'screens/login_screen.dart';
 import 'theme/app_theme.dart';
@@ -65,7 +65,18 @@ class PharmaDashApp extends ConsumerWidget {
             );
           }
           if (verifiedAsync.valueOrNull == false) {
-            return const EmailVerificationRequiredScreen();
+            return const AccountStatusScreen.verifyEmail();
+          }
+
+          // A new pharmacy is temporary until an admin approves it.
+          final approvedAsync = ref.watch(pharmacyApprovedProvider);
+          if (approvedAsync.isLoading) {
+            return const Scaffold(
+              body: Center(child: CircularProgressIndicator()),
+            );
+          }
+          if (approvedAsync.valueOrNull == false) {
+            return const AccountStatusScreen.pendingApproval();
           }
 
           final locAsync = ref.watch(pharmacyLocationFutureProvider);

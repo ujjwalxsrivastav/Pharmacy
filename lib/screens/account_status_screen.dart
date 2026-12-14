@@ -5,10 +5,34 @@ import '../providers/providers.dart';
 import '../services/auth_service.dart';
 import '../theme/app_theme.dart';
 
-/// Shown when a pharmacy account is signed in but its email is not verified.
-/// The app stays locked until the check passes.
-class EmailVerificationRequiredScreen extends ConsumerWidget {
-  const EmailVerificationRequiredScreen({super.key});
+/// Shown when a pharmacy account is signed in but may not use the app yet:
+/// the email is not verified, or an admin has not approved the account.
+class AccountStatusScreen extends ConsumerWidget {
+  final String title;
+  final String message;
+  final IconData icon;
+
+  const AccountStatusScreen({
+    super.key,
+    required this.title,
+    required this.message,
+    this.icon = Icons.hourglass_top_rounded,
+  });
+
+  /// The email check failed.
+  const AccountStatusScreen.verifyEmail({super.key})
+      : title = 'Verify your email',
+        message = 'We cannot open the app until your email is verified.\n'
+            'The account is deleted if the email stays unverified for 5 days.',
+        icon = Icons.mark_email_unread_outlined;
+
+  /// The email is fine, but no admin has approved the account yet.
+  const AccountStatusScreen.pendingApproval({super.key})
+      : title = 'Waiting for admin approval',
+        message = 'An admin will check your pharmacy details.\n'
+            'We send you an email when the account is approved. '
+            'If the admin does not approve it, the account is deleted and the email tells you why.',
+        icon = Icons.hourglass_top_rounded;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -22,11 +46,10 @@ class EmailVerificationRequiredScreen extends ConsumerWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Icon(Icons.mark_email_unread_outlined,
-                  size: 56, color: AppColors.primary),
+              Icon(icon, size: 56, color: AppColors.primary),
               const SizedBox(height: 16),
               Text(
-                'Verify your email',
+                title,
                 textAlign: TextAlign.center,
                 style: GoogleFonts.inter(
                   fontSize: 20,
@@ -35,8 +58,7 @@ class EmailVerificationRequiredScreen extends ConsumerWidget {
               ),
               const SizedBox(height: 10),
               Text(
-                'We cannot open the app until your email is verified.\n'
-                'The account is deleted if the email stays unverified for 5 days.',
+                message,
                 textAlign: TextAlign.center,
                 style: GoogleFonts.inter(
                   fontSize: 13,
@@ -56,7 +78,10 @@ class EmailVerificationRequiredScreen extends ConsumerWidget {
               ],
               const SizedBox(height: 24),
               ElevatedButton.icon(
-                onPressed: () => ref.invalidate(emailVerifiedProvider),
+                onPressed: () {
+                  ref.invalidate(emailVerifiedProvider);
+                  ref.invalidate(pharmacyApprovedProvider);
+                },
                 icon: const Icon(Icons.refresh),
                 label: const Text('Check again'),
               ),

@@ -23,6 +23,9 @@
  *     flag and not a client one.
  *   * `purgeUnverifiedPharmacies` runs every day and deletes a pharmacy
  *     account that still has `emailVerified: false` 5 days after sign-up.
+ *   * `onPharmacyApprovalChange` sends a Resend mail when an admin approves
+ *     or rejects a pharmacy. A rejected account is deleted after the mail,
+ *     and the admin's `rejectionReason` is in the mail.
  *
  * DEPLOY (this repo, separate codebase so it cannot delete the shared
  * `default` functions that the customer and rider apps deploy):
@@ -33,6 +36,7 @@
 const crypto = require('crypto');
 const {onCall, HttpsError} = require('firebase-functions/v2/https');
 const {onSchedule} = require('firebase-functions/v2/scheduler');
+const {onDocumentUpdated} = require('firebase-functions/v2/firestore');
 const {defineSecret} = require('firebase-functions/params');
 const {logger} = require('firebase-functions');
 const admin = require('firebase-admin');
@@ -133,8 +137,94 @@ function buildOtpEmail({code}) {
   return {subject, html, text};
 }
 
-async function sendResendEmail({apiKey, to, code}) {
-  const {subject, html, text} = buildOtpEmail({code});
+function buildApprovedEmail({pharmacyName}) {
+  const name = String(pharmacyName || 'your pharmacy');
+  const subject = 'Your Klinixy pharmacy account is approved';
+  const text = [
+    `Hello ${name},`,
+    '',
+    'Good news. An admin approved your Klinixy pharmacy account.',
+    'You can now sign in to the Klinixy Pharmacy app and add your stock.',
+    '',
+    `Need help? ${SUPPORT_EMAIL}`,
+    '',
+    '— Team Klinixy',
+  ].join('\n');
+
+  const html = `<!doctype html>
+<html>
+  <body style="margin:0;padding:24px;background:#f5f7fa;font-family:Arial,Helvetica,sans-serif;color:#1f2937;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:10px;">
+      <tr>
+        <td style="padding:24px;">
+          <div style="font-size:18px;font-weight:700;color:#0f766e;">Klinixy</div>
+          <p style="font-size:15px;line-height:1.6;margin:16px 0 0;">Hello ${escapeHtml(name)},</p>
+          <p style="font-size:14px;line-height:1.6;margin:8px 0 0;">
+            Good news. An admin approved your Klinixy pharmacy account.
+            You can now sign in to the Klinixy Pharmacy app and add your stock.
+          </p>
+          <p style="font-size:13px;line-height:1.6;margin:16px 0 0;color:#4b5563;">
+            Need help? <a href="mailto:${SUPPORT_EMAIL}" style="color:#0f766e;">${SUPPORT_EMAIL}</a>
+          </p>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>`;
+
+  return {subject, html, text};
+}
+
+function buildRejectedEmail({pharmacyName, reason}) {
+  const name = String(pharmacyName || 'your pharmacy');
+  const why = String(reason || '').trim() || 'The details did not pass our check.';
+  const subject = 'Your Klinixy pharmacy account was not approved';
+  const text = [
+    `Hello ${name},`,
+    '',
+    'An admin did not approve your Klinixy pharmacy account.',
+    `Reason: ${why}`,
+    '',
+    'The account has been deleted. You can register again with correct details.',
+    '',
+    `Need help? ${SUPPORT_EMAIL}`,
+    '',
+    '— Team Klinixy',
+  ].join('\n');
+
+  const html = `<!doctype html>
+<html>
+  <body style="margin:0;padding:24px;background:#f5f7fa;font-family:Arial,Helvetica,sans-serif;color:#1f2937;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:10px;">
+      <tr>
+        <td style="padding:24px;">
+          <div style="font-size:18px;font-weight:700;color:#0f766e;">Klinixy</div>
+          <p style="font-size:15px;line-height:1.6;margin:16px 0 0;">Hello ${escapeHtml(name)},</p>
+          <p style="font-size:14px;line-height:1.6;margin:8px 0 0;">
+            An admin did not approve your Klinixy pharmacy account.
+          </p>
+          <div style="font-size:13px;line-height:1.6;margin:12px 0;padding:12px;background:#fef2f2;border-radius:8px;color:#7f1d1d;">
+            <b>Reason:</b> ${escapeHtml(why)}
+          </div>
+          <p style="font-size:13px;line-height:1.6;margin:8px 0 0;color:#4b5563;">
+            The account has been deleted. You can register again with correct details.
+          </p>
+          <p style="font-size:13px;line-height:1.6;margin:16px 0 0;color:#4b5563;">
+            Need help? <a href="mailto:${SUPPORT_EMAIL}" style="color:#0f766e;">${SUPPORT_EMAIL}</a>
+          </p>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>`;
+
+  return {subject, html, text};
+}
+
+async function sendResendEmail({apiKey, to, code, subject, html, text}) {
+  if (code) {
+    ({subject, html, text} = buildOtpEmail({code}));
+  }
   let response;
   let body = {};
   try {
@@ -406,7 +496,11 @@ exports.purgeUnverifiedPharmacies = onSchedule(
         if (String(data.role ?? '').toLowerCase() !== 'pharmacy') continue;
 
         try {
-          await deletePharmacyAccount({uid: user.uid, data});
+          await deletePharmacyAccount({
+            uid: user.uid,
+            data,
+            reason: 'email not verified within 5 days',
+          });
           removed += 1;
           logger.info(`[pharmacy-purge] deleted unverified account ${user.uid}`);
         } catch (error) {
@@ -420,7 +514,7 @@ exports.purgeUnverifiedPharmacies = onSchedule(
   },
 );
 
-async function deletePharmacyAccount({uid, data}) {
+async function deletePharmacyAccount({uid, data, reason}) {
   const pharmacyId = String(data.pharmacyId ?? '').trim();
   const now = admin.firestore.Timestamp.now();
 
@@ -454,13 +548,123 @@ async function deletePharmacyAccount({uid, data}) {
   }
 
   // Keep a small audit row: no email address, no password, no personal data.
-  batch.set(db.collection(MARKED_COLLECTION).doc(uid), {
-    uid,
-    pharmacyId,
-    reason: 'email not verified within 5 days',
-    deletedAt: now,
-  });
+  if (uid.length > 0) {
+    batch.set(db.collection(MARKED_COLLECTION).doc(uid), {
+      uid,
+      pharmacyId,
+      reason: String(reason || 'deleted'),
+      deletedAt: now,
+    });
+  }
 
   await batch.commit();
-  await admin.auth().deleteUser(uid);
+  if (uid.length > 0) {
+    try {
+      await admin.auth().deleteUser(uid);
+    } catch (error) {
+      if (error?.code !== 'auth/user-not-found') throw error;
+    }
+  }
 }
+
+// ─── Admin decision on a new pharmacy ───
+// The admin console sets `approved: true` to keep the account, or
+// `approvalStatus: 'rejected'` plus `rejectionReason` to remove it.
+// This trigger sends the mail in both cases, and deletes a rejected account
+// after the mail is on its way.
+exports.onPharmacyApprovalChange = onDocumentUpdated(
+  {
+    document: 'pharmacies/{pharmacyId}',
+    region: REGION,
+    secrets: [RESEND_API_KEY],
+    timeoutSeconds: 60,
+  },
+  async event => {
+    const before = event.data?.before?.data() ?? {};
+    const after = event.data?.after?.data() ?? {};
+
+    const approved = after.approved === true && before.approved !== true;
+    const rejected =
+      after.approvalStatus === 'rejected' &&
+      before.approvalStatus !== 'rejected';
+    if (!approved && !rejected) return;
+
+    const to = normalizeEmail(after.email ?? before.email);
+    if (!to) {
+      logger.warn(`[pharmacy-approval] ${event.params.pharmacyId} has no email`);
+      return;
+    }
+
+    const pharmacyName = String(
+      after.pharmacyName ?? after.name ?? event.params.pharmacyId,
+    );
+    // The app reads the approval flag from `users/{uid}`, so find the owner
+    // before we send the mail.
+    let uid = String(after.ownerUid ?? after.uid ?? '').trim();
+    if (uid.length === 0) {
+      try {
+        const owner = await db
+          .collection('users')
+          .where('pharmacyId', '==', event.params.pharmacyId)
+          .limit(1)
+          .get();
+        uid = owner.docs[0]?.id ?? '';
+      } catch (_) {
+        uid = '';
+      }
+    }
+
+    const mail = approved
+      ? buildApprovedEmail({pharmacyName})
+      : buildRejectedEmail({pharmacyName, reason: after.rejectionReason});
+
+    const result = await sendResendEmail({
+      apiKey: RESEND_API_KEY.value(),
+      to,
+      ...mail,
+    });
+    if (!result.sent) {
+      logger.error(
+        `[pharmacy-approval] mail failed for ${maskEmail(to)}: ${result.error}`,
+      );
+    }
+
+    if (approved) {
+      // Let the app open for this account. A mail failure must not lock an
+      // approved pharmacy out.
+      if (uid.length > 0) {
+        await db.collection('users').doc(uid).set(
+          {
+            approved: true,
+            approvalStatus: 'approved',
+            approvedAt: admin.firestore.Timestamp.now(),
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          },
+          {merge: true},
+        );
+      }
+      logger.info(`[pharmacy-approval] ${event.params.pharmacyId} approved`);
+      return;
+    }
+
+    if (!result.sent) {
+      // Do not delete an account whose owner never got the reason.
+      await event.data.after.ref.set(
+        {
+          approvalStatus: 'rejected',
+          approvalMailFailed: true,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        },
+        {merge: true},
+      );
+      return;
+    }
+
+    await deletePharmacyAccount({
+      uid,
+      data: {...after, pharmacyId: event.params.pharmacyId},
+      reason: 'rejected by admin',
+    });
+    logger.info(`[pharmacy-approval] ${event.params.pharmacyId} rejected and removed`);
+  },
+);

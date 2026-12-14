@@ -154,6 +154,17 @@ service cloud.firestore {
         && resource.data.get('ownerUid', '') == request.auth.uid;
     }
 
+    // Approval and verification flags are server or admin decisions. A
+    // pharmacy may edit its own profile and stock, but it can never approve
+    // itself, lift a rejection, or mark its email verified.
+    function keepsApprovalFields() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+        'approved', 'approvalStatus', 'approvalMailFailed',
+        'approvedAt', 'approvedBy', 'rejectedAt', 'rejectedBy', 'rejectionReason',
+        'emailVerified', 'emailVerifiedAt', 'emailVerificationDeadline',
+      ]);
+    }
+
     // ── Public catalogue (read-only for guests) ───────────────────
     // Pharmacies write the shared product catalogue from their inventory
     // screen (best-effort ecosystem sync), so a signed-in write is allowed.
@@ -186,7 +197,9 @@ service cloud.firestore {
         match /pharmacies/{pharmacyId} {
           allow read: if true;
           allow create: if isAdmin() || createsOwnPharmacyDoc();
-          allow update, delete: if isAdmin() || updatesOwnPharmacyDoc();
+          allow update: if isAdmin() ||
+            (updatesOwnPharmacyDoc() && keepsApprovalFields());
+          allow delete: if isAdmin() || updatesOwnPharmacyDoc();
 
           match /{allSub=**} {
             allow read: if true;
@@ -200,7 +213,9 @@ service cloud.firestore {
     match /areas/{areaId}/pharmacies/{pharmacyId} {
       allow read: if true;
       allow create: if isAdmin() || createsOwnPharmacyDoc();
-      allow update, delete: if isAdmin() || updatesOwnPharmacyDoc();
+      allow update: if isAdmin() ||
+        (updatesOwnPharmacyDoc() && keepsApprovalFields());
+      allow delete: if isAdmin() || updatesOwnPharmacyDoc();
 
       match /{allSub=**} {
         allow read: if true;
@@ -215,7 +230,9 @@ service cloud.firestore {
     match /pharmacies/{pharmacyId} {
       allow read: if true;
       allow create: if isAdmin() || createsOwnPharmacyDoc();
-      allow update, delete: if isAdmin() || updatesOwnPharmacyDoc();
+      allow update: if isAdmin() ||
+        (updatesOwnPharmacyDoc() && keepsApprovalFields());
+      allow delete: if isAdmin() || updatesOwnPharmacyDoc();
 
       match /{allSub=**} {
         allow read: if true;
@@ -224,7 +241,10 @@ service cloud.firestore {
     }
     match /{path=**}/pharmacies/{pharmacyId} {
       allow read: if true;
-      allow write: if isAdmin() || createsOwnPharmacyDoc() || updatesOwnPharmacyDoc();
+      allow create: if isAdmin() || createsOwnPharmacyDoc();
+      allow update: if isAdmin() ||
+        (updatesOwnPharmacyDoc() && keepsApprovalFields());
+      allow delete: if isAdmin() || updatesOwnPharmacyDoc();
     }
 
     // ── Medicine requests (pharmacy owner → admin review) ─────────
@@ -258,7 +278,11 @@ service cloud.firestore {
 
     // ── Users & private subcollections ────────────────────────────
     match /users/{userId} {
-      allow read, write: if isOwner(userId) || isAdmin();
+      allow read: if isOwner(userId) || isAdmin();
+      allow create, delete: if isOwner(userId) || isAdmin();
+      // A user may edit their own record, but never the approval or email
+      // verified flags: those come from an admin and from a Cloud Function.
+      allow update: if isAdmin() || (isOwner(userId) && keepsApprovalFields());
 
       match /addresses/{addressId} {
         allow read, write: if isOwner(userId) || isAdmin();

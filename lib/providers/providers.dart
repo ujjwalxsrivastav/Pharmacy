@@ -53,6 +53,13 @@ final emailVerifiedProvider = FutureProvider<bool>((ref) async {
   return ref.read(authServiceProvider).isEmailVerified(user);
 });
 
+// A new pharmacy is temporary until an admin approves it.
+final pharmacyApprovedProvider = FutureProvider<bool>((ref) async {
+  final user = ref.watch(authUserProvider).valueOrNull;
+  if (user == null) return false;
+  return ref.read(authServiceProvider).isApproved(user);
+});
+
 // ─── Pharmacy Location FutureProvider ─────────────────────────────────────────
 final pharmacyLocationFutureProvider = FutureProvider<PharmacyLocation?>((ref) async {
   final user = ref.watch(authUserProvider).valueOrNull;

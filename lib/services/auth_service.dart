@@ -130,7 +130,31 @@ class AuthService {
         'Verify your email before you sign in. An account that stays unverified for 5 days is deleted.',
       );
     }
+
+    if (!await isApproved(user)) {
+      await _auth.signOut();
+      throw const PharmacyAuthException(
+        'An admin has not approved this pharmacy yet. You get an email when they approve it.',
+      );
+    }
     return credential;
+  }
+
+  /// True when an admin approved the account, or when it is an account made
+  /// before approval existed (no `approved` field).
+  Future<bool> isApproved(User user) async {
+    try {
+      final snap = await _db
+          .collection('users')
+          .doc(user.uid)
+          .get(const GetOptions(source: Source.server));
+      final data = snap.data();
+      if (data == null) return true;
+      if (data['approved'] == true) return true;
+      return data['approved'] == null;
+    } catch (_) {
+      return true;
+    }
   }
 
   // ─── Sign Up ─────────────────────────────────────────────────────────────
@@ -179,6 +203,10 @@ class AuthService {
       ...profile.toMap(),
       'emailVerified': false,
       'emailVerificationDeadline': verifyDeadline,
+      // Temporary account. An admin decides in the admin console.
+      'approved': false,
+      'approvalStatus': 'pending',
+      'approvalRequestedAt': Timestamp.now(),
     };
 
     // 1. Root pharmacies doc: pharmacies/{pharmacySlug} (clean, human-readable name slug)
@@ -249,6 +277,8 @@ class AuthService {
       'email': email.trim(),
       'emailVerified': false,
       'emailVerificationDeadline': verifyDeadline,
+      'approved': false,
+      'approvalStatus': 'pending',
       'phone': phone.trim(),
       'state': state.trim(),
       'pincode': pincode.trim(),
