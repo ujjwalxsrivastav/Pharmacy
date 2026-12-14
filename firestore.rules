@@ -167,6 +167,26 @@ service cloud.firestore {
       ]);
     }
 
+    // Phone verification is written only by the sendPhoneOtp / verifyPhoneOtp
+    // Cloud Functions (the Admin SDK bypasses these rules). Refusing the whole
+    // set here means a client cannot swap in an unverified number, cannot
+    // self-assign the verified flag, and cannot keep a stale 'verified' tick
+    // after changing the number: the Fast2SMS OTP flow is the only way in.
+    function keepsVerifiedPhone() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+        'phone', 'phoneVerified', 'verifiedPhone',
+        'phoneVerifiedAt', 'phoneVerifiedVia',
+      ]);
+    }
+
+    // A number may be saved when the profile is first created, but it starts
+    // unverified — the OTP callable is what flips the flag.
+    function unverifiedPhoneOnCreate() {
+      return request.resource.data.get('phoneVerified', false) == false
+        && request.resource.data.get('verifiedPhone', '') == ''
+        && !('phoneVerifiedAt' in request.resource.data);
+    }
+
     // ── Public catalogue (read-only for guests) ───────────────────
     // Pharmacies write the shared product catalogue from their inventory
     // screen (best-effort ecosystem sync), so a signed-in write is allowed.
@@ -281,10 +301,15 @@ service cloud.firestore {
     // ── Users & private subcollections ────────────────────────────
     match /users/{userId} {
       allow read: if isOwner(userId) || isAdmin();
-      allow create, delete: if isOwner(userId) || isAdmin();
-      // A user may edit their own record, but never the approval or email
-      // verified flags: those come from an admin and from a Cloud Function.
-      allow update: if isAdmin() || (isOwner(userId) && keepsApprovalFields());
+      // A profile may carry a phone from day one, but never a verified tick:
+      // only verifyPhoneOtp writes that.
+      allow create: if isAdmin() || (isOwner(userId) && unverifiedPhoneOnCreate());
+      allow delete: if isOwner(userId) || isAdmin();
+      // A user may edit their own record, but never the approval, email
+      // verified or phone verified fields: those come from an admin and from
+      // a Cloud Function. Changing the number means re-running the OTP flow.
+      allow update: if isAdmin() ||
+        (isOwner(userId) && keepsApprovalFields() && keepsVerifiedPhone());
 
       match /addresses/{addressId} {
         allow read, write: if isOwner(userId) || isAdmin();
@@ -297,6 +322,15 @@ service cloud.firestore {
       match /{allSub=**} {
         allow read, write: if isOwner(userId) || isAdmin();
       }
+    }
+
+    // ── Phone verification (server only) ──────────────────────────
+    // One document per account: the salt, the hash of the live code, its
+    // expiry and the attempt count. A client that could read this doc could
+    // brute-force a 6-digit code offline, so NO client may touch it at all.
+    // sendPhoneOtp / verifyPhoneOtp use the Admin SDK, which bypasses rules.
+    match /phone_verifications/{uid} {
+      allow read, write: if false;
     }
 
     // ── Orders ────────────────────────────────────────────────────
