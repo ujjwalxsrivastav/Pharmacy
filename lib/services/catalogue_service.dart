@@ -68,30 +68,30 @@ class CatalogueService {
 
   /// Search the approved catalogue in memory.
   ///
-  /// Empty [query] returns the first page sorted by name. A non-empty query
-  /// matches the whole phrase first, then every word (name / generic name /
-  /// manufacturer). No Firestore query runs here after the first load.
-  Future<List<CatalogueMedicine>> search(String query, {int pageSize = 40}) async {
+  /// Empty [query] returns the WHOLE list sorted by name, so the screen opens
+  /// with every approved medicine. A non-empty query matches the whole phrase
+  /// first, then every word (name / generic name / manufacturer). No Firestore
+  /// query runs here after the first load.
+  Future<List<CatalogueMedicine>> search(String query) async {
     final clean = query.trim().toLowerCase();
     final all = await allApproved();
 
-    if (clean.isEmpty) return all.take(pageSize).toList();
+    if (clean.isEmpty) return all;
 
     String hay(CatalogueMedicine m) =>
         '${m.name} ${m.genericName} ${m.manufacturer}'.toLowerCase();
 
     final exact = all.where((m) => hay(m).contains(clean)).toList();
-    if (exact.isNotEmpty) return exact.take(pageSize).toList();
+    if (exact.isNotEmpty) return exact;
 
     final tokens =
         clean.split(RegExp(r'[^a-z0-9]+')).where((t) => t.isNotEmpty).toList();
     if (tokens.isEmpty) return const [];
 
-    final wordMatch = all.where((m) {
+    return all.where((m) {
       final text = hay(m);
       return tokens.every(text.contains);
     }).toList();
-    return wordMatch.take(pageSize).toList();
   }
 
   /// One catalogue entry by id, or null when it is missing / not approved.

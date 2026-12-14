@@ -240,18 +240,36 @@ class _CataloguePickerScreenState extends ConsumerState<CataloguePickerScreen> {
       );
     }
 
-    return ListView.separated(
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 110),
-      itemCount: _results.length,
-      separatorBuilder: (_, __) => const SizedBox(height: 8),
-      itemBuilder: (_, i) {
-        final med = _results[i];
-        return _CatalogueTile(
-          medicine: med,
-          inInventory: owned.contains(med.id),
-          onAdd: () => _openAddSheet(med),
-        );
-      },
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(18, 0, 18, 4),
+          child: Text(
+            '${_results.length} approved medicine${_results.length == 1 ? '' : 's'}',
+            style: GoogleFonts.inter(
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              color: colors.textHint,
+            ),
+          ),
+        ),
+        Expanded(
+          child: ListView.separated(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 110),
+            itemCount: _results.length,
+            separatorBuilder: (_, __) => const SizedBox(height: 8),
+            itemBuilder: (_, i) {
+              final med = _results[i];
+              return _CatalogueTile(
+                medicine: med,
+                inInventory: owned.contains(med.id),
+                onAdd: () => _openAddSheet(med),
+              );
+            },
+          ),
+        ),
+      ],
     );
   }
 
