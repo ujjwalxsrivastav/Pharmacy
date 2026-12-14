@@ -116,7 +116,7 @@ service cloud.firestore {
     // `catalogueLinked` flag and stay valid.
     function catalogueLinkOk() {
       return !('catalogueLinked' in request.resource.data)
-        || !(request.resource.data.get('catalogueLinked') == true)
+        || !(request.resource.data.get('catalogueLinked', false) == true)
         || isApprovedMedicine(request.resource.data.get('medicineId', ''));
     }
 
