@@ -246,6 +246,36 @@ class DatabaseService {
     } catch (_) {}
   }
 
+  // A stock subcollection can exist while its parent pharmacy doc does not.
+  // The admin console lists stores from `pharmacies`, so such a store is
+  // invisible there. This makes sure the parent doc exists (once per session).
+  static bool _rootDocEnsured = false;
+
+  Future<void> _ensureRootPharmacyDoc(String uid) async {
+    if (_rootDocEnsured || uid.isEmpty) return;
+    try {
+      final snap = await _rootPharmacyRef.get();
+      if (!snap.exists) {
+        await _rootPharmacyRef.set({
+          'uid': uid,
+          'ownerUid': uid,
+          'pharmacyId': pharmacyId,
+          'pharmacyName': pharmacyName,
+          'name': pharmacyName,
+          'city': location.city,
+          'cityId': location.cityId,
+          'area': location.area,
+          'areaId': location.areaId,
+          'createdAt': FieldValue.serverTimestamp(),
+          'updatedAt': FieldValue.serverTimestamp(),
+        });
+      }
+      _rootDocEnsured = true;
+    } catch (_) {
+      // A blocked write must never stop the stock save below.
+    }
+  }
+
   Future<int> syncAllMedicinesToEcosystem() async {
     int syncedCount = 0;
     try {
@@ -310,6 +340,8 @@ class DatabaseService {
     if (stock < 0) {
       throw Exception('Stock quantity cannot be negative.');
     }
+
+    await _ensureRootPharmacyDoc(addedByUid);
 
     final rootStockRef = _rootPharmacyRef.collection('stock').doc(medId);
     final existing = await rootStockRef.get();
