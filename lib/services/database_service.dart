@@ -652,28 +652,12 @@ class DatabaseService {
         }
       }
 
-      // 2. Atomically decrement stock
-      for (final item in order.items) {
-        final stockDocRef =
-            _rootPharmacyRef.collection('stock').doc(item.medicineId);
-        transaction.update(stockDocRef, {
-          'stock': FieldValue.increment(-item.quantity),
-          'updatedAt': FieldValue.serverTimestamp(),
-          'updatedBy': byUid,
-        });
-
-        final nestedStockDocRef =
-            _nestedPharmacyRef.collection('stock').doc(item.medicineId);
-        transaction.update(nestedStockDocRef, {
-          'stock': FieldValue.increment(-item.quantity),
-          'updatedAt': FieldValue.serverTimestamp(),
-          'updatedBy': byUid,
-        });
-      }
-
-      // 3. Update order state
+      // 2. Update order state.
+      // Stock does NOT leave here any more: the bag can still be rejected or
+      // never collected. It leaves once, at pickup, in settlePickupStock().
       transaction.update(orderRef, {
         'status': 'accepted',
+        'acceptedAt': FieldValue.serverTimestamp(),
         'updatedAt': FieldValue.serverTimestamp(),
         'statusHistory': FieldValue.arrayUnion([
           {
@@ -707,6 +691,96 @@ class DatabaseService {
         }
       ]),
     });
+  }
+
+  /// Takes the ordered lines out of this pharmacy's stock exactly once.
+  ///
+  /// Runs when the order has left the shop (picked / out for delivery /
+  /// delivered). The order doc is the ledger: `stockDeducted == true` makes
+  /// every later call a no-op, so a retry, a rider write and this app can all
+  /// ask for it without ever double-counting.
+  /// Returns true when this call did the work.
+  Future<bool> settlePickupStock({
+    required KlinixyOrder order,
+    required String byUid,
+  }) async {
+    if (order.stockDeducted || !order.hasLeftPharmacy) return false;
+    if (order.items.isEmpty) return false;
+
+    final orderRef = _db.collection('orders').doc(order.id);
+    var didWork = false;
+
+    await _db.runTransaction((transaction) async {
+      final orderSnap = await transaction.get(orderRef);
+      if (!orderSnap.exists) return;
+      final data = orderSnap.data() ?? {};
+      if (data['stockDeducted'] == true) return; // already settled
+      final status = (data['status'] ?? '').toString().toLowerCase();
+      if (!['picked', 'out_for_delivery', 'delivered'].contains(status)) return;
+
+      final rawItems = (data['items'] as List<dynamic>? ?? const []);
+      final lines = <String, int>{};
+      for (final raw in rawItems) {
+        if (raw is! Map) continue;
+        final id = (raw['medicineId'] ?? raw['productId'] ?? '').toString();
+        final qty = ((raw['quantity'] ?? raw['qty'] ?? 0) as num).toInt();
+        if (id.isEmpty || qty <= 0) continue;
+        lines[id] = (lines[id] ?? 0) + qty;
+      }
+      if (lines.isEmpty) return;
+
+      for (final entry in lines.entries) {
+        final rootRef = _rootPharmacyRef.collection('stock').doc(entry.key);
+        final rootSnap = await transaction.get(rootRef);
+        if (rootSnap.exists) {
+          final current =
+              ((rootSnap.data()?['stock'] ?? rootSnap.data()?['stockCount'] ?? 0)
+                      as num)
+                  .toInt();
+          // Never below zero: a race for the last unit clamps and is flagged.
+          final next = (current - entry.value) < 0 ? 0 : current - entry.value;
+          transaction.update(rootRef, {
+            'stock': next,
+            'stockCount': next,
+            'quantity': next,
+            'inStock': next > 0,
+            'available': next > 0,
+            'updatedAt': FieldValue.serverTimestamp(),
+            'updatedBy': byUid,
+          });
+        }
+
+        if (_nestedPharmacyRef.path != _rootPharmacyRef.path) {
+          final nestedRef = _nestedPharmacyRef.collection('stock').doc(entry.key);
+          final nestedSnap = await transaction.get(nestedRef);
+          if (nestedSnap.exists) {
+            final current =
+                ((nestedSnap.data()?['stock'] ?? nestedSnap.data()?['stockCount'] ?? 0)
+                        as num)
+                    .toInt();
+            final next = (current - entry.value) < 0 ? 0 : current - entry.value;
+            transaction.update(nestedRef, {
+              'stock': next,
+              'stockCount': next,
+              'quantity': next,
+              'inStock': next > 0,
+              'available': next > 0,
+              'updatedAt': FieldValue.serverTimestamp(),
+              'updatedBy': byUid,
+            });
+          }
+        }
+      }
+
+      transaction.update(orderRef, {
+        'stockDeducted': true,
+        'stockDeductedAt': FieldValue.serverTimestamp(),
+        'updatedAt': FieldValue.serverTimestamp(),
+      });
+      didWork = true;
+    });
+
+    return didWork;
   }
 
   Future<void> markOrderPacked({

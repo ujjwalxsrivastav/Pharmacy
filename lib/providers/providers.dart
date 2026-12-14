@@ -105,6 +105,13 @@ final pendingOrdersCountProvider = Provider<int>((ref) {
   return orders.where((o) => o.isPlaced).length;
 });
 
+/// Orders still open for this shop: not delivered, not rejected, not cancelled.
+/// It drives the badge on the Orders tab.
+final activeOrdersCountProvider = Provider<int>((ref) {
+  final orders = ref.watch(ordersStreamProvider).valueOrNull ?? [];
+  return orders.where((o) => o.isOpen).length;
+});
+
 // ─── Suppliers Stream (P9 Inventory Depth) ────────────────────────────────────
 final suppliersStreamProvider = StreamProvider<List<Supplier>>((ref) {
   final db = ref.watch(databaseServiceProvider);

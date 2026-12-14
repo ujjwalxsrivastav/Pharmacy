@@ -6,6 +6,7 @@ import '../services/auth_service.dart';
 import '../widgets/profile_bottom_sheet.dart';
 import 'dashboard_screen.dart';
 import 'inventory_screen.dart';
+import 'orders_screen.dart';
 import 'sales_screen.dart';
 import 'alerts_screen.dart';
 import 'counter_billing_screen.dart';
@@ -16,6 +17,7 @@ class HomeShell extends ConsumerWidget {
   static const _screens = <Widget>[
     DashboardScreen(),
     InventoryScreen(),
+    OrdersScreen(),
     CounterBillingScreen(),
     SalesScreen(),
     AlertsScreen(),
@@ -28,6 +30,7 @@ class HomeShell extends ConsumerWidget {
     final profileAsync = ref.watch(pharmacyProfileProvider);
     final authUser = ref.watch(authUserProvider).valueOrNull;
     final cartCount = ref.watch(cartTotalUnitsProvider);
+    final orderCount = ref.watch(activeOrdersCountProvider);
 
     String formatDisplayName(String email) {
       final clean = email.trim();
@@ -181,6 +184,22 @@ class HomeShell extends ConsumerWidget {
                 icon: Icon(Icons.inventory_2_outlined),
                 activeIcon: Icon(Icons.inventory_2_rounded),
                 label: 'Inventory'),
+            BottomNavigationBarItem(
+                icon: orderCount > 0
+                    ? Badge(
+                        label: Text('$orderCount'),
+                        backgroundColor: AppColors.error,
+                        child: const Icon(Icons.receipt_long_outlined),
+                      )
+                    : const Icon(Icons.receipt_long_outlined),
+                activeIcon: orderCount > 0
+                    ? Badge(
+                        label: Text('$orderCount'),
+                        backgroundColor: AppColors.error,
+                        child: const Icon(Icons.receipt_long_rounded),
+                      )
+                    : const Icon(Icons.receipt_long_rounded),
+                label: 'Orders'),
             BottomNavigationBarItem(
                 icon: cartCount > 0
                     ? Badge(

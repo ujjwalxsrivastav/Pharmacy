@@ -90,6 +90,39 @@ void main() {
       expect(order.statusHistory.length, 2);
       expect(order.statusHistory.last.reason, isNotNull);
     });
+
+    test('pickup code and rider assignment surface for handover', () {
+      KlinixyOrder build({String? pickupCode, String? assignedRiderId}) {
+        return KlinixyOrder(
+          id: 'ord_pickup',
+          pharmacyId: 'Test',
+          customerId: 'cust_222',
+          customerName: 'Meera',
+          customerPhone: '+919876511111',
+          deliveryAddress: 'Selaqui, Dehradun',
+          items: const [],
+          subtotal: 100.0,
+          total: 100.0,
+          status: 'packed',
+          pickupCode: pickupCode,
+          assignedRiderId: assignedRiderId,
+        );
+      }
+
+      final unassigned = build();
+      expect(unassigned.isPacked, isTrue);
+      expect(unassigned.hasRider, isFalse);
+      expect(unassigned.hasPickupCode, isFalse);
+
+      final assigned = build(pickupCode: '4821', assignedRiderId: 'rider_7');
+      expect(assigned.hasRider, isTrue);
+      expect(assigned.hasPickupCode, isTrue);
+      expect(assigned.pickupCode, '4821');
+
+      // Anything that is not exactly four digits is treated as "no code".
+      expect(build(pickupCode: '12ab').hasPickupCode, isFalse);
+      expect(build(pickupCode: '12345').hasPickupCode, isFalse);
+    });
   });
 }
 

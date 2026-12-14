@@ -17,6 +17,13 @@ class OrdersScreen extends ConsumerStatefulWidget {
 class _OrdersScreenState extends ConsumerState<OrdersScreen> {
   String _selectedFilter = 'All';
 
+  /// Order tally: each order id keeps the indexes of the lines already put in
+  /// the bag and checked by the pharmacist before handover.
+  final Map<String, Set<int>> _tally = {};
+
+  /// Orders whose stock settlement is running, so two snapshots never race.
+  final Set<String> _settling = {};
+
   final List<String> _filters = [
     'All',
     'Placed',
@@ -33,6 +40,16 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     final ordersAsync = ref.watch(ordersStreamProvider);
     final db = ref.watch(databaseServiceProvider);
     final authUser = ref.watch(authUserProvider).valueOrNull;
+
+    // The rider marks the pickup; this keeps the shop's stock truthful even if
+    // the rider app writes nothing about stock. The order doc is the ledger,
+    // so a settled order is skipped and nothing is ever counted twice.
+    ref.listen<AsyncValue<List<KlinixyOrder>>>(ordersStreamProvider,
+        (previous, next) {
+      final orders = next.valueOrNull;
+      if (orders == null) return;
+      _settlePickupStock(orders, db, authUser?.uid ?? '');
+    });
 
     return Scaffold(
       backgroundColor: colors.surface,
@@ -117,9 +134,11 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                     if (_selectedFilter == 'All') return true;
                     if (_selectedFilter == 'Placed') return order.isPlaced;
                     if (_selectedFilter == 'Accepted') return order.isAccepted;
-                    if (_selectedFilter == 'Packed') return order.isPacked;
+                    if (_selectedFilter == 'Packed') {
+                      return order.isPacked && !order.hasLeftPharmacy;
+                    }
                     if (_selectedFilter == 'In Transit') {
-                      return order.isRiderAssigned || order.isPicked;
+                      return order.isRiderAssigned || order.hasLeftPharmacy;
                     }
                     if (_selectedFilter == 'Delivered') return order.isDelivered;
                     if (_selectedFilter == 'Rejected') {
@@ -552,44 +571,43 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
               ),
             ),
           ] else if (order.isPacked) ...[
-            Container(
-              padding: const EdgeInsets.all(12),
-              color: AppColors.accent.withValues(alpha: 0.05),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  const Icon(Icons.two_wheeler_rounded,
-                      size: 16, color: AppColors.accent),
-                  const SizedBox(width: 8),
-                  Text(
-                    'Packed • Awaiting Rider Pickup',
-                    style: GoogleFonts.inter(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: AppColors.accent,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ] else if (order.isRiderAssigned || order.isPicked) ...[
+            _buildPickupPanel(order, colors),
+          ] else if (order.isRiderAssigned || order.hasLeftPharmacy) ...[
             Container(
               padding: const EdgeInsets.all(12),
               color: Colors.cyan.withValues(alpha: 0.05),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
+              child: Column(
                 children: [
-                  const Icon(Icons.delivery_dining_rounded,
-                      size: 16, color: Colors.cyan),
-                  const SizedBox(width: 8),
-                  Text(
-                    'Handed Over to Rider • Out for Delivery',
-                    style: GoogleFonts.inter(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: Colors.cyan,
-                    ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const Icon(Icons.delivery_dining_rounded,
+                          size: 16, color: Colors.cyan),
+                      const SizedBox(width: 8),
+                      Text(
+                        order.hasLeftPharmacy
+                            ? 'Picked Up • Out for Delivery'
+                            : 'Rider Assigned • Awaiting Pickup',
+                        style: GoogleFonts.inter(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.cyan,
+                        ),
+                      ),
+                    ],
                   ),
+                  if (order.hasLeftPharmacy) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      order.stockDeducted
+                          ? 'Stock updated for this order'
+                          : 'Updating stock…',
+                      style: GoogleFonts.inter(
+                        fontSize: 10.5,
+                        color: colors.textSecondary,
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -620,6 +638,203 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     );
   }
 
+  /// Takes stock out once per order, when the bag has left the shop.
+  Future<void> _settlePickupStock(
+    List<KlinixyOrder> orders,
+    DatabaseService? db,
+    String uid,
+  ) async {
+    if (db == null) return;
+    final pending = orders
+        .where((o) => o.hasLeftPharmacy && !o.stockDeducted)
+        .toList();
+    if (pending.isEmpty) return;
+    for (final order in pending) {
+      if (_settling.contains(order.id)) continue;
+      _settling.add(order.id);
+      try {
+        await db.settlePickupStock(order: order, byUid: uid);
+      } catch (_) {
+        // The order stays flagged, so the next snapshot tries again.
+      } finally {
+        _settling.remove(order.id);
+      }
+    }
+  }
+
+  /// Packed / rider-assigned handover panel.
+  ///
+  /// The pickup code here is the exact `orders.pickupCode` the rider app
+  /// validates against before it will mark the order picked up. Showing the
+  /// live value (the orders stream is realtime) lets the pharmacy read the
+  /// same code the rider is holding, so the two can never disagree.
+  Widget _buildPickupPanel(KlinixyOrder order, AppColors colors) {
+    final riderAssigned = order.hasRider;
+    final hasCode = order.hasPickupCode;
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+      decoration: BoxDecoration(
+        color: AppColors.accent.withValues(alpha: 0.05),
+        border: Border(
+          top: BorderSide(color: AppColors.accent.withValues(alpha: 0.18)),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                riderAssigned
+                    ? Icons.delivery_dining_rounded
+                    : Icons.two_wheeler_rounded,
+                size: 16,
+                color: AppColors.accent,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                riderAssigned
+                    ? 'Rider Assigned • Awaiting Pickup'
+                    : 'Packed • Awaiting Rider',
+                style: GoogleFonts.inter(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.accent,
+                ),
+              ),
+            ],
+          ),
+          if (hasCode) ...[
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Pharmacy Pickup Code',
+                        style: GoogleFonts.inter(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: colors.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        'The rider enters this code to collect the order. '
+                        'Share it only after you have packed and checked the bag.',
+                        style: GoogleFonts.inter(
+                          fontSize: 10.5,
+                          height: 1.35,
+                          color: colors.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: colors.surfaceCard,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: AppColors.accent.withValues(alpha: 0.35),
+                    ),
+                  ),
+                  child: Text(
+                    order.pickupCode!,
+                    style: GoogleFonts.robotoMono(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 5,
+                      color: colors.textPrimary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ] else ...[
+            const SizedBox(height: 6),
+            Text(
+              'The pickup code appears here once a rider is assigned.',
+              textAlign: TextAlign.center,
+              style: GoogleFonts.inter(
+                fontSize: 10.5,
+                color: colors.textHint,
+              ),
+            ),
+          ],
+
+          // Order tally: the pharmacist ticks each line in the bag before the
+          // rider enters the code. The rider must check the same lines in his
+          // own app, so both sides count the same items.
+          if (order.items.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Text(
+                  'Order tally',
+                  style: GoogleFonts.inter(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: colors.textPrimary,
+                  ),
+                ),
+                const Spacer(),
+                Text(
+                  '${_checkedItemCount(order)}/${order.items.length} checked',
+                  style: GoogleFonts.inter(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: _checkedItemCount(order) == order.items.length
+                        ? AppColors.success
+                        : colors.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+            ...order.items.asMap().entries.map((entry) {
+              final checked =
+                  _tally[order.id]?.contains(entry.key) ?? false;
+              return CheckboxListTile(
+                value: checked,
+                dense: true,
+                visualDensity: VisualDensity.compact,
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                activeColor: AppColors.success,
+                title: Text(
+                  '${entry.value.medicineName} ×${entry.value.quantity}',
+                  style: GoogleFonts.inter(
+                    fontSize: 12,
+                    color: colors.textPrimary,
+                    decoration: checked ? TextDecoration.lineThrough : null,
+                  ),
+                ),
+                onChanged: (value) => setState(() {
+                  final set = _tally.putIfAbsent(order.id, () => <int>{});
+                  if (value == true) {
+                    set.add(entry.key);
+                  } else {
+                    set.remove(entry.key);
+                  }
+                }),
+              );
+            }),
+          ],
+        ],
+      ),
+    );
+  }
+
+  int _checkedItemCount(KlinixyOrder order) =>
+      _tally[order.id]?.length ?? 0;
+
   Color _statusColor(String status) {
     switch (status) {
       case 'placed':
@@ -630,6 +845,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
         return AppColors.accent;
       case 'rider_assigned':
       case 'picked':
+      case 'out_for_delivery':
         return Colors.cyan;
       case 'delivered':
         return AppColors.success;
@@ -653,7 +869,8 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Order accepted! Stock decremented atomically.'),
+            content: Text(
+                'Order accepted. Stock leaves the shelf when the rider picks it up.'),
             backgroundColor: AppColors.success,
           ),
         );
