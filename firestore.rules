@@ -90,6 +90,29 @@ service cloud.firestore {
       );
     }
 
+    // Orders: assigning a rider or moving an order into delivery requires a
+    // real, positive `riderPayout` on the same write. The rider app shows
+    // "Payout not set" when the field is missing, and the admin payout
+    // ledger derives trips from delivered orders — so an unpayable
+    // delivery must never be persistable. Riders cannot write
+    // `riderPayout` (their order rule below lists the allowed keys), and
+    // they claim/progress orders independently of this helper.
+    function orderAssignmentComplete() {
+      return !(
+        (
+          request.resource.data.get('assignedRiderId', null) is string
+          && request.resource.data.assignedRiderId != ''
+        )
+        || request.resource.data.get('status', '') in
+             ['picked', 'out_for_delivery', 'delivered']
+      ) || (
+        request.resource.data.get('assignedRiderId', null) is string
+        && request.resource.data.assignedRiderId != ''
+        && request.resource.data.get('riderPayout', null) is number
+        && request.resource.data.riderPayout > 0
+      );
+    }
+
     // ── Pharmacy helpers ──────────────────────────────────────────
     function pharmacyDoc(pharmacyId) {
       return /databases/$(database)/documents/pharmacies/$(pharmacyId);
@@ -374,7 +397,11 @@ service cloud.firestore {
         && request.resource.data.totalAmount is number
         && request.resource.data.totalAmount > 0;
 
-      allow update: if isAdmin() || (isSignedIn() && (
+      // Admins must set a rider and a positive rider payout before an order
+      // can be assigned or moved into delivery. The rider/pharmacy/customer
+      // branches below are unchanged: riders claim orders before an admin
+      // sets the payout, so gating them here would break claiming.
+      allow update: if (isAdmin() && orderAssignmentComplete()) || (isSignedIn() && (
         // Customer: cancellation only. Cannot touch totals, payment state,
         // items, addresses, or any other field.
         (
