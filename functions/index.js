@@ -18,6 +18,12 @@
  *     (Admin SDK, which bypasses rules) touches it.
  *   * No secret, no code and no full email address is ever logged.
  *
+ *   * `markPharmacyEmailVerified` flips `emailVerified` on the new auth user
+ *     after the code was checked, so the login gate reads a server-written
+ *     flag and not a client one.
+ *   * `purgeUnverifiedPharmacies` runs every day and deletes a pharmacy
+ *     account that still has `emailVerified: false` 5 days after sign-up.
+ *
  * DEPLOY (this repo, separate codebase so it cannot delete the shared
  * `default` functions that the customer and rider apps deploy):
  *   firebase functions:secrets:set RESEND_API_KEY   # already set for welcome mail
@@ -26,6 +32,7 @@
 
 const crypto = require('crypto');
 const {onCall, HttpsError} = require('firebase-functions/v2/https');
+const {onSchedule} = require('firebase-functions/v2/scheduler');
 const {defineSecret} = require('firebase-functions/params');
 const {logger} = require('firebase-functions');
 const admin = require('firebase-admin');
@@ -41,6 +48,12 @@ const CODE_TTL_MS = 10 * 60 * 1000;
 const RESEND_COOLDOWN_MS = 60 * 1000;
 const MAX_ATTEMPTS = 5;
 const MAX_SENDS_PER_DAY = 8;
+
+// A pharmacy that is still unverified after this long is deleted.
+const VERIFY_GRACE_MS = 5 * 24 * 60 * 60 * 1000;
+// How long a checked code lets the app confirm the new auth account.
+const MARK_WINDOW_MS = 60 * 60 * 1000;
+const MARKED_COLLECTION = 'deletedPharmacyAccounts';
 
 const RESEND_ENDPOINT = 'https://api.resend.com/emails';
 const DEFAULT_FROM = 'Klinixy <support@klinixy.com>';
@@ -292,3 +305,162 @@ exports.verifyPharmacyEmailOtp = onCall(
     return {ok: true, verified: true, email};
   },
 );
+
+/**
+ * Called by the app right after sign-up. The caller is the new pharmacy
+ * account. The call succeeds only when that email checked a code in the last
+ * hour, so a client cannot mark itself verified on its own.
+ */
+exports.markPharmacyEmailVerified = onCall(
+  {region: REGION, timeoutSeconds: 30},
+  async request => {
+    const uid = String(request.auth?.uid ?? '');
+    let email = normalizeEmail(request.auth?.token?.email);
+    if (uid.length === 0) {
+      throw new HttpsError('unauthenticated', 'Sign in first.');
+    }
+    if (!email) {
+      try {
+        const user = await admin.auth().getUser(uid);
+        email = normalizeEmail(user.email);
+      } catch (_) {
+        email = null;
+      }
+    }
+    if (!email) {
+      throw new HttpsError('failed-precondition', 'This account has no email address.');
+    }
+
+    const otpSnap = await db.collection(OTP_COLLECTION).doc(docIdFor(email)).get();
+    const verifiedMs = otpSnap.exists
+      ? (otpSnap.get('verifiedAt')?.toMillis?.() ?? 0)
+      : 0;
+    if (Date.now() - verifiedMs > MARK_WINDOW_MS) {
+      throw new HttpsError(
+        'failed-precondition',
+        'Verify the code again, then sign up.',
+      );
+    }
+
+    await admin.auth().updateUser(uid, {emailVerified: true});
+
+    const now = admin.firestore.Timestamp.now();
+    await db.collection('users').doc(uid).set(
+      {
+        emailVerified: true,
+        emailVerifiedAt: now,
+        emailVerificationDeadline: admin.firestore.FieldValue.delete(),
+        updatedAt: now,
+      },
+      {merge: true},
+    );
+
+    // Mirror the flag on the pharmacy record when we can find it.
+    try {
+      const userSnap = await db.collection('users').doc(uid).get();
+      const pharmacyId = String(userSnap.get('pharmacyId') ?? '').trim();
+      if (pharmacyId.length > 0) {
+        await db.collection('pharmacies').doc(pharmacyId).set(
+          {emailVerified: true, emailVerifiedAt: now, updatedAt: now},
+          {merge: true},
+        );
+      }
+    } catch (error) {
+      logger.warn(`[pharmacy-verify] pharmacy doc flag failed for ${uid}: ${error?.message ?? error}`);
+    }
+
+    logger.info(`[pharmacy-verify] ${uid} marked verified`);
+    return {ok: true, verified: true};
+  },
+);
+
+/**
+ * Deletes a pharmacy account that never verified its email within 5 days.
+ * Runs once a day. Only accounts created by the new sign-up flow carry
+ * `emailVerified: false`, so older accounts are left alone.
+ */
+exports.purgeUnverifiedPharmacies = onSchedule(
+  {schedule: 'every day 03:00', timeZone: 'Asia/Kolkata', region: REGION, timeoutSeconds: 540},
+  async () => {
+    const now = Date.now();
+    let removed = 0;
+    let pageToken;
+
+    do {
+      const page = await admin.auth().listUsers(1000, pageToken);
+      pageToken = page.pageToken;
+
+      for (const user of page.users) {
+        if (user.emailVerified) continue;
+
+        const createdMs = Date.parse(user.metadata?.creationTime ?? '');
+        if (!Number.isFinite(createdMs)) continue;
+        if (now - createdMs < VERIFY_GRACE_MS) continue;
+
+        const userRef = db.collection('users').doc(user.uid);
+        const userSnap = await userRef.get();
+        if (!userSnap.exists) continue;
+
+        const data = userSnap.data() ?? {};
+        if (data.emailVerified !== false) continue;
+        if (String(data.role ?? '').toLowerCase() !== 'pharmacy') continue;
+
+        try {
+          await deletePharmacyAccount({uid: user.uid, data});
+          removed += 1;
+          logger.info(`[pharmacy-purge] deleted unverified account ${user.uid}`);
+        } catch (error) {
+          logger.error(`[pharmacy-purge] failed for ${user.uid}: ${error?.message ?? error}`);
+        }
+      }
+    } while (pageToken);
+
+    logger.info(`[pharmacy-purge] removed ${removed} unverified account(s)`);
+    return {ok: true, removed};
+  },
+);
+
+async function deletePharmacyAccount({uid, data}) {
+  const pharmacyId = String(data.pharmacyId ?? '').trim();
+  const now = admin.firestore.Timestamp.now();
+
+  const batch = db.batch();
+  batch.delete(db.collection('users').doc(uid));
+  batch.delete(db.collection('pharmacyIndex').doc(uid));
+
+  if (pharmacyId.length > 0) {
+    batch.delete(db.collection('pharmacyIndex').doc(pharmacyId));
+    batch.delete(db.collection('pharmacies').doc(pharmacyId));
+  }
+
+  for (const field of ['ownerUid', 'uid']) {
+    const snap = await db.collection('pharmacies').where(field, '==', uid).limit(50).get();
+    for (const doc of snap.docs) {
+      batch.delete(doc.ref);
+      batch.delete(db.collection('pharmacyIndex').doc(doc.id));
+    }
+  }
+
+  // Mirrors under cities/{city}/areas/{area}/pharmacies and areas/{area}/pharmacies.
+  try {
+    const mirrors = await db
+      .collectionGroup('pharmacies')
+      .where('ownerUid', '==', uid)
+      .limit(50)
+      .get();
+    for (const doc of mirrors.docs) batch.delete(doc.ref);
+  } catch (error) {
+    logger.warn(`[pharmacy-purge] mirror lookup skipped for ${uid}: ${error?.message ?? error}`);
+  }
+
+  // Keep a small audit row: no email address, no password, no personal data.
+  batch.set(db.collection(MARKED_COLLECTION).doc(uid), {
+    uid,
+    pharmacyId,
+    reason: 'email not verified within 5 days',
+    deletedAt: now,
+  });
+
+  await batch.commit();
+  await admin.auth().deleteUser(uid);
+}

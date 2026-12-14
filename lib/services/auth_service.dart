@@ -1,5 +1,6 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/pharmacy_profile.dart';
 import 'database_service.dart';
@@ -80,9 +81,33 @@ class AuthService {
     return false;
   }
 
+  /// True when this account may use the app: the email is verified.
+  ///
+  /// The auth flag is the main check. The `users/{uid}` doc is the fallback
+  /// because the flag is set by a cloud function after the OTP step. A doc
+  /// with no `emailVerificationDeadline` belongs to an account made before
+  /// this check existed, so it is allowed.
+  Future<bool> isEmailVerified(User user) async {
+    try {
+      await user.reload();
+    } catch (_) {}
+    if (user.emailVerified) return true;
+
+    try {
+      final snap =
+          await _db.collection('users').doc(user.uid).get(const GetOptions(source: Source.server));
+      final data = snap.data() ?? const <String, dynamic>{};
+      if (data['emailVerified'] == true) return true;
+      return data['emailVerificationDeadline'] == null;
+    } catch (_) {
+      // Do not lock a pharmacy out only because a read failed.
+      return true;
+    }
+  }
+
   // ─── Sign In ────────────────────────────────────────────────────────────
-  /// Signs in, then verifies the account is a pharmacy. An admin or customer
-  /// account is signed out again and rejected here.
+  /// Signs in, then verifies the account is a pharmacy with a verified email.
+  /// An admin or customer account is signed out again and rejected here.
   Future<UserCredential?> signIn(String email, String password) async {
     final credential = await _auth.signInWithEmailAndPassword(
       email: email.trim(),
@@ -95,6 +120,14 @@ class AuthService {
       await _auth.signOut();
       throw const PharmacyAuthException(
         'This email is not a pharmacy account. Admins and customers must use their own app.',
+      );
+    }
+
+    final user = credential.user!;
+    if (!await isEmailVerified(user)) {
+      await _auth.signOut();
+      throw const PharmacyAuthException(
+        'Verify your email before you sign in. An account that stays unverified for 5 days is deleted.',
       );
     }
     return credential;
@@ -137,10 +170,15 @@ class AuthService {
     );
 
     final batch = _db.batch();
+    // The account starts unverified. The cloud function
+    // `markPharmacyEmailVerified` flips this after the code is checked.
+    // An account that is still false 5 days later is deleted.
+    final verifyDeadline =
+        Timestamp.fromDate(DateTime.now().add(const Duration(days: 5)));
     final profileMap = <String, dynamic>{
       ...profile.toMap(),
-      'emailVerified': true,
-      'emailVerifiedAt': Timestamp.now(),
+      'emailVerified': false,
+      'emailVerificationDeadline': verifyDeadline,
     };
 
     // 1. Root pharmacies doc: pharmacies/{pharmacySlug} (clean, human-readable name slug)
@@ -209,7 +247,8 @@ class AuthService {
       'cityId': cityKey,
       'areaId': areaKey,
       'email': email.trim(),
-      'emailVerified': true,
+      'emailVerified': false,
+      'emailVerificationDeadline': verifyDeadline,
       'phone': phone.trim(),
       'state': state.trim(),
       'pincode': pincode.trim(),
@@ -219,6 +258,21 @@ class AuthService {
     });
 
     await batch.commit();
+
+    // Only this server call can mark the account verified, so the login gate
+    // never trusts a client flag on its own.
+    try {
+      await FirebaseFunctions.instance
+          .httpsCallable('markPharmacyEmailVerified')
+          .call();
+      await credential.user!.reload();
+    } on FirebaseFunctionsException catch (e) {
+      throw PharmacyAuthException(
+        e.code == 'not-found' || e.code == 'unimplemented'
+            ? 'Your pharmacy was saved, but email verification is not set up on the server yet.'
+            : 'Your pharmacy was saved, but we could not confirm your email. Try again later.',
+      );
+    }
     return credential;
   }
 

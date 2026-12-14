@@ -45,6 +45,14 @@ final authUserProvider = StreamProvider<User?>((ref) {
   return ref.watch(authServiceProvider).authStateChanges;
 });
 
+// ─── Email verification gate ─────────────────────────────────────────────────
+// A pharmacy may use the app only when its email is verified.
+final emailVerifiedProvider = FutureProvider<bool>((ref) async {
+  final user = ref.watch(authUserProvider).valueOrNull;
+  if (user == null) return false;
+  return ref.read(authServiceProvider).isEmailVerified(user);
+});
+
 // ─── Pharmacy Location FutureProvider ─────────────────────────────────────────
 final pharmacyLocationFutureProvider = FutureProvider<PharmacyLocation?>((ref) async {
   final user = ref.watch(authUserProvider).valueOrNull;

@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'firebase_options.dart';
 import 'providers/providers.dart';
 import 'services/auth_service.dart';
+import 'screens/email_verification_required_screen.dart';
 import 'screens/home_shell.dart';
 import 'screens/login_screen.dart';
 import 'theme/app_theme.dart';
@@ -54,6 +55,17 @@ class PharmaDashApp extends ConsumerWidget {
         data: (user) {
           if (user == null) {
             return const LoginScreen();
+          }
+
+          // A pharmacy can use the app only when its email is verified.
+          final verifiedAsync = ref.watch(emailVerifiedProvider);
+          if (verifiedAsync.isLoading) {
+            return const Scaffold(
+              body: Center(child: CircularProgressIndicator()),
+            );
+          }
+          if (verifiedAsync.valueOrNull == false) {
+            return const EmailVerificationRequiredScreen();
           }
 
           final locAsync = ref.watch(pharmacyLocationFutureProvider);
