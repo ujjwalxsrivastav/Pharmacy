@@ -161,6 +161,8 @@ service cloud.firestore {
       return !request.resource.data.diff(resource.data).affectedKeys().hasAny([
         'approved', 'approvalStatus', 'approvalMailFailed',
         'approvedAt', 'approvedBy', 'rejectedAt', 'rejectedBy', 'rejectionReason',
+        'deletionRequested', 'deletionReason', 'deletionRequestedAt',
+        'deletionRequestedBy', 'deletionMailFailed',
         'emailVerified', 'emailVerifiedAt', 'emailVerificationDeadline',
       ]);
     }

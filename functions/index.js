@@ -221,6 +221,54 @@ function buildRejectedEmail({pharmacyName, reason}) {
   return {subject, html, text};
 }
 
+function buildDeletedEmail({pharmacyName, reason}) {
+  const name = String(pharmacyName || 'your pharmacy');
+  const why = String(reason || '').trim() || 'An admin removed the account.';
+  const subject = 'Your Klinixy pharmacy account was deleted';
+  const text = [
+    `Hello ${name},`,
+    '',
+    'An admin deleted your Klinixy pharmacy account.',
+    `Reason: ${why}`,
+    '',
+    'Your pharmacy no longer appears in the Klinixy app.',
+    'If you think this is a mistake, write to us.',
+    '',
+    `Need help? ${SUPPORT_EMAIL}`,
+    '',
+    '— Team Klinixy',
+  ].join('\n');
+
+  const html = `<!doctype html>
+<html>
+  <body style="margin:0;padding:24px;background:#f5f7fa;font-family:Arial,Helvetica,sans-serif;color:#1f2937;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:10px;">
+      <tr>
+        <td style="padding:24px;">
+          <div style="font-size:18px;font-weight:700;color:#0f766e;">Klinixy</div>
+          <p style="font-size:15px;line-height:1.6;margin:16px 0 0;">Hello ${escapeHtml(name)},</p>
+          <p style="font-size:14px;line-height:1.6;margin:8px 0 0;">
+            An admin deleted your Klinixy pharmacy account.
+          </p>
+          <div style="font-size:13px;line-height:1.6;margin:12px 0;padding:12px;background:#fef2f2;border-radius:8px;color:#7f1d1d;">
+            <b>Reason:</b> ${escapeHtml(why)}
+          </div>
+          <p style="font-size:13px;line-height:1.6;margin:8px 0 0;color:#4b5563;">
+            Your pharmacy no longer appears in the Klinixy app.
+            If you think this is a mistake, write to us.
+          </p>
+          <p style="font-size:13px;line-height:1.6;margin:16px 0 0;color:#4b5563;">
+            Need help? <a href="mailto:${SUPPORT_EMAIL}" style="color:#0f766e;">${SUPPORT_EMAIL}</a>
+          </p>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>`;
+
+  return {subject, html, text};
+}
+
 async function sendResendEmail({apiKey, to, code, subject, html, text}) {
   if (code) {
     ({subject, html, text} = buildOtpEmail({code}));
@@ -567,11 +615,12 @@ async function deletePharmacyAccount({uid, data, reason}) {
   }
 }
 
-// ─── Admin decision on a new pharmacy ───
-// The admin console sets `approved: true` to keep the account, or
-// `approvalStatus: 'rejected'` plus `rejectionReason` to remove it.
-// This trigger sends the mail in both cases, and deletes a rejected account
-// after the mail is on its way.
+// ─── Admin decision on a pharmacy ───
+// The admin console sets `approved: true` to keep the account,
+// `approvalStatus: 'rejected'` plus `rejectionReason` to refuse a new one, or
+// `deletionRequested: true` plus `deletionReason` to remove an existing one.
+// This trigger sends the mail in every case, and deletes the account after
+// the mail is on its way.
 exports.onPharmacyApprovalChange = onDocumentUpdated(
   {
     document: 'pharmacies/{pharmacyId}',
@@ -587,7 +636,10 @@ exports.onPharmacyApprovalChange = onDocumentUpdated(
     const rejected =
       after.approvalStatus === 'rejected' &&
       before.approvalStatus !== 'rejected';
-    if (!approved && !rejected) return;
+    const removed =
+      after.deletionRequested === true &&
+      before.deletionRequested !== true;
+    if (!approved && !rejected && !removed) return;
 
     const to = normalizeEmail(after.email ?? before.email);
     if (!to) {
@@ -616,7 +668,9 @@ exports.onPharmacyApprovalChange = onDocumentUpdated(
 
     const mail = approved
       ? buildApprovedEmail({pharmacyName})
-      : buildRejectedEmail({pharmacyName, reason: after.rejectionReason});
+      : removed
+        ? buildDeletedEmail({pharmacyName, reason: after.deletionReason})
+        : buildRejectedEmail({pharmacyName, reason: after.rejectionReason});
 
     const result = await sendResendEmail({
       apiKey: RESEND_API_KEY.value(),
@@ -651,8 +705,8 @@ exports.onPharmacyApprovalChange = onDocumentUpdated(
       // Do not delete an account whose owner never got the reason.
       await event.data.after.ref.set(
         {
-          approvalStatus: 'rejected',
           approvalMailFailed: true,
+          deletionMailFailed: removed,
           updatedAt: admin.firestore.FieldValue.serverTimestamp(),
         },
         {merge: true},
@@ -663,8 +717,10 @@ exports.onPharmacyApprovalChange = onDocumentUpdated(
     await deletePharmacyAccount({
       uid,
       data: {...after, pharmacyId: event.params.pharmacyId},
-      reason: 'rejected by admin',
+      reason: removed ? 'deleted by admin' : 'rejected by admin',
     });
-    logger.info(`[pharmacy-approval] ${event.params.pharmacyId} rejected and removed`);
+    logger.info(
+      `[pharmacy-approval] ${event.params.pharmacyId} ${removed ? 'deleted' : 'rejected'} and removed`,
+    );
   },
 );
