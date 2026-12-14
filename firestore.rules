@@ -299,26 +299,34 @@ service cloud.firestore {
 
     // ── Orders ────────────────────────────────────────────────────
     match /orders/{orderId} {
+      // TEMPORARY (owner request, Dec 2026): orders are world-readable so the
+      // local Adda console can load them without a sign-in gate. This exposes
+      // customer names, phone numbers and delivery addresses to anyone who
+      // can reach the Firestore API — the owner asked for this on purpose.
+      // The strict rule is kept below, commented out, so it can go back.
+      //
       // Read: the customer who owns it, an admin, a rider — either the
       // rider it is assigned to, or any approved rider while it is still
       // unclaimed in the offer pool (packed/ready, nobody assigned) — or
       // the pharmacy the order is placed with.
-      allow read: if isSignedIn() && (
-        isOwner(resource.data.userId) ||
-        isAdmin() ||
-        isPharmacyOwner(resource.data.get('pharmacyId', '')) ||
-        (
-          isRider() && (
-            resource.data.assignedRiderId == request.auth.uid ||
-            (
-              (!('assignedRiderId' in resource.data) ||
-                resource.data.assignedRiderId == null ||
-                resource.data.assignedRiderId == '') &&
-              resource.data.status in ['packed', 'ready']
-            )
-          )
-        )
-      );
+      //
+      // allow read: if isSignedIn() && (
+      //   isOwner(resource.data.userId) ||
+      //   isAdmin() ||
+      //   isPharmacyOwner(resource.data.get('pharmacyId', '')) ||
+      //   (
+      //     isRider() && (
+      //       resource.data.assignedRiderId == request.auth.uid ||
+      //       (
+      //         (!('assignedRiderId' in resource.data) ||
+      //           resource.data.assignedRiderId == null ||
+      //           resource.data.assignedRiderId == '') &&
+      //         resource.data.status in ['packed', 'ready']
+      //       )
+      //     )
+      //   )
+      // );
+      allow read: if true;
 
       // Clients can only create an UNPAID order. `paymentStatus` is flipped
       // to 'paid' exclusively by the verifyRazorpayPayment Cloud Function
