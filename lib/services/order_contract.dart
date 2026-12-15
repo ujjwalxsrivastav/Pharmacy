@@ -6,6 +6,41 @@ String? _nonEmptyString(Object? value) {
   return text.isEmpty ? null : text;
 }
 
+/// The delivery address as one readable line. New orders carry the customer
+/// app's address MAP under `deliveryAddress` and the display line under
+/// `address`; older orders may carry a plain string.
+String _orderAddress(Map<String, dynamic> data) {
+  final line = data['address'];
+  if (line is String && line.trim().isNotEmpty) return line.trim();
+  final raw = data['deliveryAddress'];
+  if (raw is String) return raw.trim();
+  if (raw is Map) {
+    final direct = raw['address'];
+    if (direct is String && direct.trim().isNotEmpty) return direct.trim();
+    String part(String key) {
+      final v = raw[key];
+      return v is String ? v.trim() : '';
+    }
+
+    final line1 = part('addressLine1').isNotEmpty
+        ? part('addressLine1')
+        : part('houseNo');
+    final line2 = part('addressLine2').isNotEmpty
+        ? part('addressLine2')
+        : part('buildingName');
+    final parts = [
+      line1,
+      line2,
+      part('city') == part('area') ? '' : part('area'),
+      part('city'),
+      part('pincode'),
+      part('state'),
+    ].where((e) => e.isNotEmpty).toList();
+    return parts.join(', ');
+  }
+  return '';
+}
+
 /// Item in a Klinixy quick-commerce order.
 class OrderItem {
   final String medicineId;
@@ -168,10 +203,35 @@ class KlinixyOrder {
         .map((e) => OrderItem.fromMap(Map<String, dynamic>.from(e)))
         .toList();
 
-    final rawHistory = data['statusHistory'] as List<dynamic>? ?? [];
-    final historyList = rawHistory
-        .map((e) => OrderStatusEntry.fromMap(Map<String, dynamic>.from(e)))
-        .toList();
+    // statusHistory has two shapes in the wild: the customer app writes a
+    // MAP (`{placed: <time>, packed: <time>, ...}`) and old orders may carry
+    // a LIST of {status, at, by}. Accept both so a new order never breaks
+    // the pharmacy inbox.
+    final rawHistory = data['statusHistory'];
+    final historyList = <OrderStatusEntry>[];
+    if (rawHistory is List) {
+      for (final e in rawHistory) {
+        if (e is Map) {
+          historyList.add(
+            OrderStatusEntry.fromMap(Map<String, dynamic>.from(e)),
+          );
+        }
+      }
+    } else if (rawHistory is Map) {
+      rawHistory.forEach((key, value) {
+        DateTime? at;
+        if (value is Timestamp) {
+          at = value.toDate();
+        } else if (value is String) {
+          at = DateTime.tryParse(value);
+        }
+        historyList.add(OrderStatusEntry(
+          status: key.toString(),
+          at: at ?? DateTime.now(),
+          by: '',
+        ));
+      });
+    }
 
     return KlinixyOrder(
       id: doc.id,
@@ -179,14 +239,14 @@ class KlinixyOrder {
       customerId: data['customerId'] ?? '',
       customerName: data['customerName'] ?? 'Customer',
       customerPhone: data['customerPhone'] ?? '',
-      deliveryAddress: data['deliveryAddress'] ?? '',
+      deliveryAddress: _orderAddress(data),
       deliveryLocation: data['deliveryLocation'] is GeoPoint
           ? (data['deliveryLocation'] as GeoPoint)
           : null,
       items: itemsList,
       subtotal: ((data['subtotal'] ?? 0.0) as num).toDouble(),
       deliveryFee: ((data['deliveryFee'] ?? 0.0) as num).toDouble(),
-      total: ((data['total'] ?? 0.0) as num).toDouble(),
+      total: ((data['total'] ?? data['totalAmount'] ?? 0.0) as num).toDouble(),
       paymentMethod: data['paymentMethod'] ?? 'COD',
       paymentStatus: data['paymentStatus'] ?? 'pending',
       status: data['status'] ?? 'placed',

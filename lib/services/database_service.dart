@@ -655,17 +655,14 @@ class DatabaseService {
       // 2. Update order state.
       // Stock does NOT leave here any more: the bag can still be rejected or
       // never collected. It leaves once, at pickup, in settlePickupStock().
+      // statusHistory is a MAP on every order (the customer app writes
+      // {placed: ...}, the rider app adds picked / out_for_delivery as keys),
+      // so each step must be written with dot notation into that map.
       transaction.update(orderRef, {
         'status': 'accepted',
         'acceptedAt': FieldValue.serverTimestamp(),
         'updatedAt': FieldValue.serverTimestamp(),
-        'statusHistory': FieldValue.arrayUnion([
-          {
-            'status': 'accepted',
-            'at': Timestamp.now(),
-            'by': byUid,
-          }
-        ]),
+        'statusHistory.accepted': FieldValue.serverTimestamp(),
       });
     });
   }
@@ -682,14 +679,7 @@ class DatabaseService {
       'status': 'rejected',
       'rejectionReason': reason.trim(),
       'updatedAt': FieldValue.serverTimestamp(),
-      'statusHistory': FieldValue.arrayUnion([
-        {
-          'status': 'rejected',
-          'at': Timestamp.now(),
-          'by': byUid,
-          'reason': reason.trim(),
-        }
-      ]),
+      'statusHistory.rejected': FieldValue.serverTimestamp(),
     });
   }
 
@@ -790,13 +780,7 @@ class DatabaseService {
     await _db.collection('orders').doc(orderId).update({
       'status': 'packed',
       'updatedAt': FieldValue.serverTimestamp(),
-      'statusHistory': FieldValue.arrayUnion([
-        {
-          'status': 'packed',
-          'at': Timestamp.now(),
-          'by': byUid,
-        }
-      ]),
+      'statusHistory.packed': FieldValue.serverTimestamp(),
     });
   }
 

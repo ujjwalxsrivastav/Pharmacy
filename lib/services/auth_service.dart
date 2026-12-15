@@ -87,6 +87,12 @@ class AuthService {
   /// because the flag is set by a cloud function after the OTP step. A doc
   /// with no `emailVerificationDeadline` belongs to an account made before
   /// this check existed, so it is allowed.
+  /// TEMPORARY TEST SWITCH: when false, email + mobile OTP verification is
+  /// not required at registration. The OTP code, UI and callables stay in
+  /// place; only the checks are skipped. Admin approval still applies.
+  /// Set to true to turn registration verification back on.
+  static const bool registrationVerificationEnabled = false;
+
   Future<bool> isEmailVerified(User user) async {
     try {
       await user.reload();
@@ -124,7 +130,7 @@ class AuthService {
     }
 
     final user = credential.user!;
-    if (!await isEmailVerified(user)) {
+    if (registrationVerificationEnabled && !await isEmailVerified(user)) {
       await _auth.signOut();
       throw const PharmacyAuthException(
         'Verify your email before you sign in. An account that stays unverified for 5 days is deleted.',
@@ -203,6 +209,9 @@ class AuthService {
       ...profile.toMap(),
       'emailVerified': false,
       'emailVerificationDeadline': verifyDeadline,
+      // The mobile number was checked by the SMS code before sign-up.
+      // `markPharmacyPhoneVerified` writes the server-side flag.
+      'phoneVerified': false,
       // Temporary account. An admin decides in the admin console.
       'approved': false,
       'approvalStatus': 'pending',
@@ -280,6 +289,7 @@ class AuthService {
       'approved': false,
       'approvalStatus': 'pending',
       'phone': phone.trim(),
+      'phoneVerified': false,
       'state': state.trim(),
       'pincode': pincode.trim(),
       'pharmacyName': pharmacyName.trim(),
@@ -288,6 +298,12 @@ class AuthService {
     });
 
     await batch.commit();
+
+    if (!registrationVerificationEnabled) {
+      // TEMPORARY TEST MODE: skip the email + mobile verify calls so sign-up
+      // works without the OTP Cloud Functions. Admin approval still runs.
+      return credential;
+    }
 
     // Only this server call can mark the account verified, so the login gate
     // never trusts a client flag on its own.
@@ -301,6 +317,20 @@ class AuthService {
         e.code == 'not-found' || e.code == 'unimplemented'
             ? 'Your pharmacy was saved, but email verification is not set up on the server yet.'
             : 'Your pharmacy was saved, but we could not confirm your email. Try again later.',
+      );
+    }
+
+    // Mobile check: the server reads the SMS code record for this number and
+    // writes `phoneVerified`. A client cannot write that flag itself.
+    try {
+      await FirebaseFunctions.instance
+          .httpsCallable('markPharmacyPhoneVerified')
+          .call({'phone': phone.trim()});
+    } on FirebaseFunctionsException catch (e) {
+      throw PharmacyAuthException(
+        e.code == 'not-found' || e.code == 'unimplemented'
+            ? 'Your pharmacy was saved, but mobile verification is not set up on the server yet.'
+            : 'Your pharmacy was saved, but we could not confirm your mobile number. Try again later.',
       );
     }
     return credential;

@@ -190,6 +190,18 @@ service cloud.firestore {
       ]);
     }
 
+    // The mobile check is the same kind of server decision: only the
+    // `markPharmacyPhoneVerified` Cloud Function (Admin SDK, which bypasses
+    // these rules) may write the verified fields. A pharmacy can still edit
+    // its number and profile, but a change to the number must go through
+    // the Fast2SMS code first — so the verified flags can never be set here.
+    function keepsPhoneVerification() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+        'phoneVerified', 'phoneVerifiedAt', 'verifiedPhone',
+      ]);
+    }
+
+
     // Phone verification is written only by the sendPhoneOtp / verifyPhoneOtp
     // Cloud Functions (the Admin SDK bypasses these rules). Refusing the whole
     // set here means a client cannot swap in an unverified number, cannot
@@ -241,9 +253,11 @@ service cloud.firestore {
 
         match /pharmacies/{pharmacyId} {
           allow read: if true;
-          allow create: if isAdmin() || createsOwnPharmacyDoc();
+          allow create: if isAdmin() ||
+            (createsOwnPharmacyDoc() && unverifiedPhoneOnCreate());
           allow update: if isAdmin() ||
-            (updatesOwnPharmacyDoc() && keepsApprovalFields());
+            (updatesOwnPharmacyDoc() && keepsApprovalFields() &&
+              keepsPhoneVerification());
           allow delete: if isAdmin() || updatesOwnPharmacyDoc();
 
           match /{allSub=**} {
@@ -257,9 +271,11 @@ service cloud.firestore {
     // ── Direct area root mirror (areas > pharmacies) ──────────────
     match /areas/{areaId}/pharmacies/{pharmacyId} {
       allow read: if true;
-      allow create: if isAdmin() || createsOwnPharmacyDoc();
+      allow create: if isAdmin() ||
+        (createsOwnPharmacyDoc() && unverifiedPhoneOnCreate());
       allow update: if isAdmin() ||
-        (updatesOwnPharmacyDoc() && keepsApprovalFields());
+        (updatesOwnPharmacyDoc() && keepsApprovalFields() &&
+          keepsPhoneVerification());
       allow delete: if isAdmin() || updatesOwnPharmacyDoc();
 
       match /{allSub=**} {
@@ -274,9 +290,11 @@ service cloud.firestore {
     // come from the catalogue must point at an approved catalogue entry.
     match /pharmacies/{pharmacyId} {
       allow read: if true;
-      allow create: if isAdmin() || createsOwnPharmacyDoc();
+      allow create: if isAdmin() ||
+        (createsOwnPharmacyDoc() && unverifiedPhoneOnCreate());
       allow update: if isAdmin() ||
-        (updatesOwnPharmacyDoc() && keepsApprovalFields());
+        (updatesOwnPharmacyDoc() && keepsApprovalFields() &&
+          keepsPhoneVerification());
       allow delete: if isAdmin() || updatesOwnPharmacyDoc();
 
       match /{allSub=**} {
@@ -286,9 +304,11 @@ service cloud.firestore {
     }
     match /{path=**}/pharmacies/{pharmacyId} {
       allow read: if true;
-      allow create: if isAdmin() || createsOwnPharmacyDoc();
+      allow create: if isAdmin() ||
+        (createsOwnPharmacyDoc() && unverifiedPhoneOnCreate());
       allow update: if isAdmin() ||
-        (updatesOwnPharmacyDoc() && keepsApprovalFields());
+        (updatesOwnPharmacyDoc() && keepsApprovalFields() &&
+          keepsPhoneVerification());
       allow delete: if isAdmin() || updatesOwnPharmacyDoc();
     }
 
@@ -420,7 +440,8 @@ service cloud.firestore {
           && request.resource.data.totalAmount == resource.data.totalAmount
           && request.resource.data.paymentStatus == resource.data.paymentStatus
           && request.resource.data.diff(resource.data).affectedKeys()
-               .hasOnly(['status', 'statusHistory', 'updatedAt', 'rejectionReason'])
+               .hasOnly(['status', 'statusHistory', 'updatedAt', 'rejectionReason',
+                 'acceptedAt', 'packedAt', 'stockDeducted', 'stockDeductedAt'])
         )
         // Rider: claim an unclaimed packed/ready order for themselves, or
         // progress an order already assigned to them. Money, payment state
@@ -444,7 +465,8 @@ service cloud.firestore {
             'openBoxImage', 'openBoxPhotoUrl', 'verified_items',
             'codMethod', 'codPaymentStatus', 'codPaymentRef', 'codUpiUtr',
             'codUpiProofUrl', 'codUpiId', 'codUpiAmount', 'codUpiSubmittedAt',
-            'codUpiSubmittedBy', 'codUpiQrShownAt', 'updatedAt',
+            'codUpiSubmittedBy', 'codUpiQrShownAt', 'codCashCollectedAt',
+            'updatedAt',
           ])
           && request.resource.data.status in [
             'packed', 'ready', 'picked', 'out_for_delivery', 'delivered',
@@ -652,6 +674,15 @@ service cloud.firestore {
     // through the Admin SDK, which bypasses these rules. No client may see
     // the hashed code, so this block stays a hard deny.
     match /pharmacyEmailOtps/{emailId} {
+      allow read, write: if false;
+    }
+
+    // ── Mobile OTP state (Cloud Functions only) ──────────────────
+    // `sendPharmacyPhoneOtp` / `verifyPharmacyPhoneOtp` keep the Fast2SMS
+    // code here, keyed by the hash of the number. A client that could read
+    // this doc could brute-force a 6-digit code offline, so this block is a
+    // hard deny and the Admin SDK is the only reader.
+    match /pharmacyPhoneOtps/{phoneId} {
       allow read, write: if false;
     }
 

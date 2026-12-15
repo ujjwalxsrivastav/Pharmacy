@@ -6,6 +6,7 @@ import 'package:google_fonts/google_fonts.dart';
 import '../theme/app_theme.dart';
 import '../services/auth_service.dart';
 import '../services/email_otp_service.dart';
+import '../services/phone_otp_service.dart';
 import '../utils/india_locations.dart';
 
 class LoginScreen extends ConsumerStatefulWidget {
@@ -33,6 +34,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
   final _phoneCtrl = TextEditingController();
   final _pincodeCtrl = TextEditingController();
   final _otpCtrl = TextEditingController();
+  final _phoneCodeCtrl = TextEditingController();
   String? _state;
   String? _city;
   String? _area;
@@ -46,6 +48,15 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
   Timer? _resendTimer;
   int _resendSeconds = 0;
 
+  // mobile OTP (Fast2SMS, sent by a Cloud Function)
+  bool _phoneOtpSent = false;
+  bool _phoneVerified = false;
+  bool _sendingPhoneOtp = false;
+  bool _verifyingPhoneOtp = false;
+  String _verifiedPhone = '';
+  Timer? _phoneResendTimer;
+  int _phoneResendSeconds = 0;
+
   bool _obscure = true;
   bool _isLoading = false;
 
@@ -56,6 +67,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
   void initState() {
     super.initState();
     _emailCtrl.addListener(_onEmailChanged);
+    _phoneCtrl.addListener(_onPhoneChanged);
     _animCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 350),
@@ -68,7 +80,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
   @override
   void dispose() {
     _emailCtrl.removeListener(_onEmailChanged);
+    _phoneCtrl.removeListener(_onPhoneChanged);
     _resendTimer?.cancel();
+    _phoneResendTimer?.cancel();
     _animCtrl.dispose();
     _emailCtrl.dispose();
     _passCtrl.dispose();
@@ -77,7 +91,23 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
     _phoneCtrl.dispose();
     _pincodeCtrl.dispose();
     _otpCtrl.dispose();
+    _phoneCodeCtrl.dispose();
     super.dispose();
+  }
+
+  /// A verified number stays verified only while the field still holds it.
+  /// Editing the number clears the check, so the new number needs its code.
+  void _onPhoneChanged() {
+    if (!_phoneVerified) return;
+    final typed = _phoneCtrl.text.trim();
+    if (typed == _verifiedPhone) return;
+    setState(() {
+      _phoneVerified = false;
+      _phoneOtpSent = false;
+      _phoneCodeCtrl.clear();
+      _phoneResendTimer?.cancel();
+      _phoneResendSeconds = 0;
+    });
   }
 
   void _toggleMode() {
@@ -147,20 +177,154 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                       ),
                       const SizedBox(height: 14),
                       _label('Mobile Number', colors),
-                      _field(
-                        controller: _phoneCtrl,
-                        hint: '10-digit mobile number',
-                        icon: Icons.phone_outlined,
-                        keyboardType: TextInputType.phone,
-                        validator: (v) {
-                          final phone = v!.trim();
-                          if (phone.isEmpty) return 'Required';
-                          if (!RegExp(r'^[6-9]\d{9}$').hasMatch(phone)) {
-                            return 'Enter a valid 10-digit mobile number';
-                          }
-                          return null;
-                        },
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(
+                            child: _field(
+                              controller: _phoneCtrl,
+                              hint: '10-digit mobile number',
+                              icon: Icons.phone_outlined,
+                              keyboardType: TextInputType.phone,
+                              validator: (v) {
+                                final phone = v!.trim();
+                                if (phone.isEmpty) return 'Required';
+                                if (!RegExp(r'^[6-9]\d{9}$')
+                                    .hasMatch(phone)) {
+                                  return 'Enter a valid 10-digit mobile number';
+                                }
+                                return null;
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          SizedBox(
+                            height: 52,
+                            child: ElevatedButton(
+                              onPressed: (_phoneVerified || _sendingPhoneOtp)
+                                  ? null
+                                  : _sendPhoneOtp,
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: _phoneVerified
+                                    ? AppColors.success
+                                    : AppColors.primary,
+                                disabledBackgroundColor: _phoneVerified
+                                    ? AppColors.success
+                                    : colors.surfaceLight,
+                                disabledForegroundColor: _phoneVerified
+                                    ? Colors.white
+                                    : colors.textHint,
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 16),
+                              ),
+                              child: _sendingPhoneOtp
+                                  ? const SizedBox(
+                                      height: 18,
+                                      width: 18,
+                                      child: CircularProgressIndicator(
+                                          strokeWidth: 2, color: Colors.white),
+                                    )
+                                  : Text(
+                                      _phoneVerified ? 'Verified' : 'Verify',
+                                      style: GoogleFonts.inter(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w700),
+                                    ),
+                            ),
+                          ),
+                        ],
                       ),
+                      if (_phoneVerified) ...[
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            const Icon(Icons.verified_rounded,
+                                size: 16, color: AppColors.success),
+                            const SizedBox(width: 6),
+                            Text(
+                              'Mobile number verified',
+                              style: GoogleFonts.inter(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: AppColors.success),
+                            ),
+                          ],
+                        ),
+                      ] else if (_phoneOtpSent) ...[
+                        const SizedBox(height: 12),
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              child: TextFormField(
+                                controller: _phoneCodeCtrl,
+                                keyboardType: TextInputType.number,
+                                maxLength: 6,
+                                style: GoogleFonts.inter(
+                                    color: colors.textPrimary,
+                                    letterSpacing: 6,
+                                    fontWeight: FontWeight.w700),
+                                decoration: const InputDecoration(
+                                  prefixIcon: Icon(Icons.sms_outlined),
+                                  hintText: 'SMS code',
+                                  counterText: '',
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            SizedBox(
+                              height: 52,
+                              child: ElevatedButton(
+                                onPressed: _verifyingPhoneOtp
+                                    ? null
+                                    : _verifyPhoneOtp,
+                                child: _verifyingPhoneOtp
+                                    ? const SizedBox(
+                                        height: 18,
+                                        width: 18,
+                                        child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color: Colors.white),
+                                      )
+                                    : Text(
+                                        'Confirm',
+                                        style: GoogleFonts.inter(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w700),
+                                      ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: _phoneResendSeconds > 0
+                              ? Text(
+                                  'Resend code in ${_phoneResendSeconds}s',
+                                  style: GoogleFonts.inter(
+                                      fontSize: 12,
+                                      color: colors.textSecondary),
+                                )
+                              : TextButton(
+                                  onPressed:
+                                      _sendingPhoneOtp ? null : _resendPhoneOtp,
+                                  style: TextButton.styleFrom(
+                                    padding: EdgeInsets.zero,
+                                    minimumSize: Size.zero,
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                  ),
+                                  child: Text(
+                                    'Resend code',
+                                    style: GoogleFonts.inter(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: AppColors.primary),
+                                  ),
+                                ),
+                        ),
+                      ],
                       const SizedBox(height: 14),
                     ],
 
@@ -638,11 +802,98 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
     }
   }
 
+  void _startPhoneResendTimer() {
+    _phoneResendTimer?.cancel();
+    _phoneResendSeconds = 60;
+    _phoneResendTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      setState(() {
+        _phoneResendSeconds--;
+        if (_phoneResendSeconds <= 0) timer.cancel();
+      });
+    });
+  }
+
+  /// Sends the 6-digit SMS code to the number in the mobile field.
+  Future<void> _sendPhoneOtp() async {
+    final phone = _phoneCtrl.text.trim();
+    if (!RegExp(r'^[6-9]\d{9}$').hasMatch(phone)) {
+      _snack('Enter a valid 10-digit mobile number.');
+      return;
+    }
+
+    setState(() => _sendingPhoneOtp = true);
+    try {
+      await ref.read(phoneOtpServiceProvider).sendOtp(phone);
+      if (!mounted) return;
+      setState(() {
+        _phoneOtpSent = true;
+        _phoneVerified = false;
+        _phoneCodeCtrl.clear();
+        _startPhoneResendTimer();
+      });
+      _snack('Verification code sent by SMS to $phone.',
+          color: AppColors.success);
+    } on PhoneOtpException catch (e) {
+      _snack(e.message);
+    } finally {
+      if (mounted) setState(() => _sendingPhoneOtp = false);
+    }
+  }
+
+  Future<void> _resendPhoneOtp() async {
+    setState(() {
+      _phoneOtpSent = false;
+      _phoneCodeCtrl.clear();
+    });
+    await _sendPhoneOtp();
+  }
+
+  Future<void> _verifyPhoneOtp() async {
+    final phone = _phoneCtrl.text.trim();
+    final code = _phoneCodeCtrl.text.trim();
+    if (!RegExp(r'^\d{6}$').hasMatch(code)) {
+      _snack('Enter the 6-digit code from the SMS.');
+      return;
+    }
+
+    setState(() => _verifyingPhoneOtp = true);
+    try {
+      await ref
+          .read(phoneOtpServiceProvider)
+          .verifyOtp(phone: phone, code: code);
+      if (!mounted) return;
+      setState(() {
+        _phoneVerified = true;
+        _verifiedPhone = phone;
+        _phoneOtpSent = false;
+        _phoneResendTimer?.cancel();
+        _phoneResendSeconds = 0;
+      });
+      _snack('Mobile number verified.', color: AppColors.success);
+    } on PhoneOtpException catch (e) {
+      _snack(e.message);
+    } finally {
+      if (mounted) setState(() => _verifyingPhoneOtp = false);
+    }
+  }
+
   Future<void> _submit() async {
     if (!_formKey.currentState!.validate()) return;
 
-    if (_isSignUp && !_emailVerified) {
+    // TEMPORARY TEST MODE: the email + mobile OTP checks at sign-up are
+    // off. Code kept for later; turn on via
+    // AuthService.registrationVerificationEnabled.
+    final verificationOff = !AuthService.registrationVerificationEnabled;
+    if (_isSignUp && !verificationOff && !_emailVerified) {
       _snack('Verify your email before you register.');
+      return;
+    }
+    if (_isSignUp && !verificationOff && !_phoneVerified) {
+      _snack('Verify your mobile number before you register.');
       return;
     }
 

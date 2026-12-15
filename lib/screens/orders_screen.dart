@@ -51,6 +51,17 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
       _settlePickupStock(orders, db, authUser?.uid ?? '');
     });
 
+    // Seeing the orders list clears the new-order badges for every open
+    // order shown here.
+    final visibleOrders = ordersAsync.valueOrNull;
+    if (visibleOrders != null && visibleOrders.isNotEmpty) {
+      final ids = visibleOrders.where((o) => o.isOpen).map((o) => o.id).toList();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ref.read(seenOrdersProvider.notifier).markSeen(ids);
+      });
+    }
+
     return Scaffold(
       backgroundColor: colors.surface,
       appBar: AppBar(
@@ -61,7 +72,9 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
         actions: [
           ordersAsync.when(
             data: (orders) {
-              final placedCount = orders.where((o) => o.isPlaced).length;
+              final seen = ref.watch(seenOrdersProvider);
+              final placedCount =
+                  orders.where((o) => o.isPlaced && !seen.contains(o.id)).length;
               if (placedCount == 0) return const SizedBox.shrink();
               return Container(
                 margin: const EdgeInsets.only(right: 16),
@@ -257,7 +270,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                     borderRadius: BorderRadius.circular(6),
                   ),
                   child: Text(
-                    order.status.toUpperCase(),
+                    _statusLabel(order).toUpperCase(),
                     style: GoogleFonts.inter(
                       fontSize: 11,
                       fontWeight: FontWeight.w700,
@@ -585,9 +598,11 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                           size: 16, color: Colors.cyan),
                       const SizedBox(width: 8),
                       Text(
-                        order.hasLeftPharmacy
+                        order.isOutForDelivery
                             ? 'Picked Up • Out for Delivery'
-                            : 'Rider Assigned • Awaiting Pickup',
+                            : order.isPicked
+                                ? 'Picked Up • Moving to Out for Delivery'
+                                : 'Rider Assigned • Awaiting Pickup',
                         style: GoogleFonts.inter(
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
@@ -834,6 +849,30 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
 
   int _checkedItemCount(KlinixyOrder order) =>
       _tally[order.id]?.length ?? 0;
+
+  /// Shop-facing status name. The raw Firestore value is never shown.
+  String _statusLabel(KlinixyOrder order) {
+    if (order.isPicked) return 'Picked Up';
+    if (order.isOutForDelivery) return 'Out for Delivery';
+    switch (order.status) {
+      case 'placed':
+        return 'New Order';
+      case 'accepted':
+        return 'Accepted';
+      case 'packed':
+        return order.hasRider ? 'Packed • Rider Assigned' : 'Packed';
+      case 'rider_assigned':
+        return 'Rider Assigned';
+      case 'delivered':
+        return 'Delivered';
+      case 'rejected':
+        return 'Rejected';
+      case 'cancelled':
+        return 'Cancelled';
+      default:
+        return order.status;
+    }
+  }
 
   Color _statusColor(String status) {
     switch (status) {

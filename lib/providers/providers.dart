@@ -1,5 +1,6 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../services/auth_service.dart';
 import '../services/database_service.dart';
 import '../models/medicine.dart';
@@ -48,6 +49,9 @@ final authUserProvider = StreamProvider<User?>((ref) {
 // ─── Email verification gate ─────────────────────────────────────────────────
 // A pharmacy may use the app only when its email is verified.
 final emailVerifiedProvider = FutureProvider<bool>((ref) async {
+  // TEMPORARY TEST MODE: email verification gate is off. Admin approval
+  // (pharmacyApprovedProvider) still applies.
+  if (!AuthService.registrationVerificationEnabled) return true;
   final user = ref.watch(authUserProvider).valueOrNull;
   if (user == null) return false;
   return ref.read(authServiceProvider).isEmailVerified(user);
@@ -100,16 +104,68 @@ final ordersStreamProvider = StreamProvider<List<KlinixyOrder>>((ref) {
   return db.getOrdersStream();
 });
 
+/// Orders this pharmacy has already seen, kept per account on this device.
+/// Opening the Orders screen marks every open order shown there as seen, so
+/// the badges clear and do not come back when the order status changes later.
+class SeenOrdersNotifier extends Notifier<Set<String>> {
+  String? _prefsKey;
+
+  @override
+  Set<String> build() {
+    final uid = ref.watch(authUserProvider).valueOrNull?.uid ?? '';
+    _prefsKey = uid.isEmpty ? null : 'seen_orders_$uid';
+    _load();
+    return <String>{};
+  }
+
+  Future<void> _load() async {
+    final key = _prefsKey;
+    if (key == null) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getStringList(key) ?? const <String>[];
+      if (saved.isEmpty) return;
+      state = {...state, ...saved};
+    } catch (_) {}
+  }
+
+  Future<void> markSeen(Iterable<String> ids) async {
+    final next = {...state};
+    var changed = false;
+    for (final id in ids) {
+      if (id.isNotEmpty && next.add(id)) changed = true;
+    }
+    if (!changed) return;
+    state = next;
+    final key = _prefsKey;
+    if (key == null) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final list = next.toList();
+      await prefs.setStringList(
+        key,
+        list.length > 300 ? list.sublist(list.length - 300) : list,
+      );
+    } catch (_) {}
+  }
+}
+
+final seenOrdersProvider =
+    NotifierProvider<SeenOrdersNotifier, Set<String>>(SeenOrdersNotifier.new);
+
+/// New orders the pharmacy has not seen yet (placed and unseen). Drives the
+/// Pending chip and the dashboard / alerts counters.
 final pendingOrdersCountProvider = Provider<int>((ref) {
   final orders = ref.watch(ordersStreamProvider).valueOrNull ?? [];
-  return orders.where((o) => o.isPlaced).length;
+  final seen = ref.watch(seenOrdersProvider);
+  return orders.where((o) => o.isPlaced && !seen.contains(o.id)).length;
 });
 
-/// Orders still open for this shop: not delivered, not rejected, not cancelled.
-/// It drives the badge on the Orders tab.
+/// Unseen open orders for this shop: drives the badge on the Orders tab.
 final activeOrdersCountProvider = Provider<int>((ref) {
   final orders = ref.watch(ordersStreamProvider).valueOrNull ?? [];
-  return orders.where((o) => o.isOpen).length;
+  final seen = ref.watch(seenOrdersProvider);
+  return orders.where((o) => o.isOpen && !seen.contains(o.id)).length;
 });
 
 // ─── Suppliers Stream (P9 Inventory Depth) ────────────────────────────────────

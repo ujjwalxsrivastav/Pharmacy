@@ -47,7 +47,14 @@ const db = admin.firestore();
 const REGION = 'us-central1';
 const RESEND_API_KEY = defineSecret('RESEND_API_KEY');
 
+// Fast2SMS key for the mobile-number OTP. It must never reach the app, so
+// only these functions read it:
+//   firebase functions:secrets:set FAST2SMS_API_KEY
+const FAST2SMS_API_KEY = defineSecret('FAST2SMS_API_KEY');
+const FAST2SMS_ENDPOINT = 'https://www.fast2sms.com/dev/bulkV2';
+
 const OTP_COLLECTION = 'pharmacyEmailOtps';
+const PHONE_OTP_COLLECTION = 'pharmacyPhoneOtps';
 const CODE_TTL_MS = 10 * 60 * 1000;
 const RESEND_COOLDOWN_MS = 60 * 1000;
 const MAX_ATTEMPTS = 5;
@@ -62,6 +69,30 @@ const MARKED_COLLECTION = 'deletedPharmacyAccounts';
 const RESEND_ENDPOINT = 'https://api.resend.com/emails';
 const DEFAULT_FROM = 'Klinixy <support@klinixy.com>';
 const SUPPORT_EMAIL = 'support@klinixy.com';
+
+/**
+ * A valid Indian mobile as its 10 digits, or null. `+91`, `91` and a trunk
+ * `0` are accepted and stripped; the number must start with 6, 7, 8 or 9.
+ */
+function normalizePhone(raw) {
+  const digits = String(raw ?? '').replace(/\D/g, '');
+  let ten;
+  if (digits.length === 10) {
+    ten = digits;
+  } else if (digits.length === 12 && digits.startsWith('91')) {
+    ten = digits.slice(2);
+  } else if (digits.length === 11 && digits.startsWith('0')) {
+    ten = digits.slice(1);
+  } else {
+    return null;
+  }
+  return /^[6-9]\d{9}$/.test(ten) ? ten : null;
+}
+
+/** Masks a phone for logs: `98*****210`. */
+function maskPhone(phone) {
+  return `${phone.slice(0, 2)}*****${phone.slice(-3)}`;
+}
 
 function normalizeEmail(raw) {
   const email = String(raw ?? '').trim().toLowerCase();
@@ -441,6 +472,265 @@ exports.verifyPharmacyEmailOtp = onCall(
 
     logger.info(`[pharmacy-otp] verified ${maskEmail(email)}`);
     return {ok: true, verified: true, email};
+  },
+);
+
+/**
+ * Sends a 6-digit code by SMS (Fast2SMS) to the mobile number typed on the
+ * sign-up form. No auth: the account does not exist yet.
+ *
+ * Same limits as the email code: valid 10 minutes, one code per number,
+ * 60s between sends, 8 sends per number per day, 5 wrong tries burn it.
+ * Only a salted hash is stored in `pharmacyPhoneOtps/{sha256(phone)}`,
+ * a collection no Firestore rule matches.
+ */
+async function deliverPhoneOtp({apiKey, phone, code}) {
+  let response;
+  try {
+    response = await fetch(FAST2SMS_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        authorization: apiKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        route: 'otp',
+        variables_values: code,
+        numbers: phone,
+        flash: 0,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch (_) {
+    return {sent: false, error: 'network error'};
+  }
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok || body?.return !== true) {
+    return {sent: false, error: `HTTP ${response.status}`};
+  }
+  return {sent: true};
+}
+
+exports.sendPharmacyPhoneOtp = onCall(
+  {region: REGION, secrets: [FAST2SMS_API_KEY], timeoutSeconds: 30},
+  async request => {
+    const phone = normalizePhone(request.data?.phone);
+    if (!phone) {
+      throw new HttpsError(
+        'invalid-argument',
+        'Enter a valid 10-digit Indian mobile number.',
+      );
+    }
+
+    const apiKey = String(FAST2SMS_API_KEY.value() ?? '').trim();
+    if (apiKey.length === 0) {
+      throw new HttpsError(
+        'failed-precondition',
+        'SMS verification is not set up on the server yet.',
+      );
+    }
+
+    const ref = db.collection(PHONE_OTP_COLLECTION).doc(docIdFor(phone));
+    const snap = await ref.get();
+    const data = snap.exists ? snap.data() ?? {} : {};
+    const now = Date.now();
+
+    const lastSentMs = data.lastSentAt?.toMillis?.() ?? 0;
+    if (now - lastSentMs < RESEND_COOLDOWN_MS) {
+      throw new HttpsError(
+        'resource-exhausted',
+        'Wait a minute before requesting a new code.',
+      );
+    }
+
+    const windowStartMs = data.sendWindowStart?.toMillis?.() ?? 0;
+    let sendCount = Number(data.sendCount ?? 0);
+    if (now - windowStartMs > 24 * 60 * 60 * 1000) sendCount = 0;
+    if (sendCount >= MAX_SENDS_PER_DAY) {
+      throw new HttpsError(
+        'resource-exhausted',
+        'Too many codes requested for this number today. Try again tomorrow.',
+      );
+    }
+
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    const salt = crypto.randomBytes(16).toString('hex');
+
+    const result = await deliverPhoneOtp({apiKey, phone, code});
+    if (!result.sent) {
+      logger.error(
+        `[pharmacy-phone-otp] send failed for ${maskPhone(phone)}: ${result.error}`,
+      );
+      throw new HttpsError('internal', 'Could not send the SMS. Try again.');
+    }
+
+    await ref.set(
+      {
+        phone,
+        codeHash: hashCode(salt, phone, code),
+        salt,
+        attempts: 0,
+        expiresAt: admin.firestore.Timestamp.fromMillis(now + CODE_TTL_MS),
+        lastSentAt: admin.firestore.Timestamp.fromMillis(now),
+        sendWindowStart:
+          sendCount === 0
+            ? admin.firestore.Timestamp.fromMillis(now)
+            : data.sendWindowStart ?? admin.firestore.Timestamp.fromMillis(now),
+        sendCount: sendCount + 1,
+        verifiedAt: admin.firestore.FieldValue.delete(),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      {merge: true},
+    );
+
+    logger.info(`[pharmacy-phone-otp] code sent to ${maskPhone(phone)}`);
+    return {ok: true, phone, expiresInSeconds: Math.round(CODE_TTL_MS / 1000)};
+  },
+);
+
+exports.verifyPharmacyPhoneOtp = onCall(
+  {region: REGION, timeoutSeconds: 30},
+  async request => {
+    const phone = normalizePhone(request.data?.phone);
+    const code = String(request.data?.code ?? '').trim();
+
+    if (!phone) {
+      throw new HttpsError(
+        'invalid-argument',
+        'Enter a valid 10-digit Indian mobile number.',
+      );
+    }
+    if (!/^\d{6}$/.test(code)) {
+      throw new HttpsError('invalid-argument', 'Enter the 6-digit code.');
+    }
+
+    const ref = db.collection(PHONE_OTP_COLLECTION).doc(docIdFor(phone));
+    const snap = await ref.get();
+    if (!snap.exists) {
+      throw new HttpsError('failed-precondition', 'Request a new code.');
+    }
+
+    const data = snap.data() ?? {};
+    if (!data.codeHash) {
+      throw new HttpsError('failed-precondition', 'Request a new code.');
+    }
+
+    const expiresMs = data.expiresAt?.toMillis?.() ?? 0;
+    if (Date.now() > expiresMs) {
+      throw new HttpsError(
+        'failed-precondition',
+        'This code expired. Request a new one.',
+      );
+    }
+
+    const attempts = Number(data.attempts ?? 0);
+    if (attempts >= MAX_ATTEMPTS) {
+      throw new HttpsError(
+        'resource-exhausted',
+        'Too many wrong tries. Request a new code.',
+      );
+    }
+
+    const expected = String(data.codeHash);
+    const actual = hashCode(String(data.salt ?? ''), phone, code);
+    const matches =
+      expected.length === actual.length &&
+      crypto.timingSafeEqual(
+        Buffer.from(expected, 'hex'),
+        Buffer.from(actual, 'hex'),
+      );
+
+    if (!matches) {
+      await ref.set(
+        {
+          attempts: attempts + 1,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        },
+        {merge: true},
+      );
+      throw new HttpsError('invalid-argument', 'Incorrect code.');
+    }
+
+    await ref.set(
+      {
+        verifiedAt: admin.firestore.FieldValue.serverTimestamp(),
+        codeHash: admin.firestore.FieldValue.delete(),
+        salt: admin.firestore.FieldValue.delete(),
+        attempts: 0,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      {merge: true},
+    );
+
+    logger.info(`[pharmacy-phone-otp] verified ${maskPhone(phone)}`);
+    return {ok: true, verified: true, phone};
+  },
+);
+
+/**
+ * Called right after sign-up. The caller is the new pharmacy account and
+ * must send the number it verified. The call succeeds only when that number
+ * checked a code in the last hour, so a client cannot mark itself verified.
+ * Writes `phoneVerified` on `users/{uid}` and on the pharmacy record.
+ */
+exports.markPharmacyPhoneVerified = onCall(
+  {region: REGION, timeoutSeconds: 30},
+  async request => {
+    const uid = String(request.auth?.uid ?? '');
+    if (uid.length === 0) {
+      throw new HttpsError('unauthenticated', 'Sign in first.');
+    }
+    const phone = normalizePhone(request.data?.phone);
+    if (!phone) {
+      throw new HttpsError(
+        'invalid-argument',
+        'Enter a valid 10-digit Indian mobile number.',
+      );
+    }
+
+    const otpSnap = await db
+      .collection(PHONE_OTP_COLLECTION)
+      .doc(docIdFor(phone))
+      .get();
+    const verifiedMs = otpSnap.exists
+      ? (otpSnap.get('verifiedAt')?.toMillis?.() ?? 0)
+      : 0;
+    if (Date.now() - verifiedMs > MARK_WINDOW_MS) {
+      throw new HttpsError(
+        'failed-precondition',
+        'Verify the code again, then sign up.',
+      );
+    }
+
+    const now = admin.firestore.Timestamp.now();
+    await db.collection('users').doc(uid).set(
+      {
+        phone,
+        phoneVerified: true,
+        verifiedPhone: phone,
+        phoneVerifiedAt: now,
+        updatedAt: now,
+      },
+      {merge: true},
+    );
+
+    try {
+      const userSnap = await db.collection('users').doc(uid).get();
+      const pharmacyId = String(userSnap.get('pharmacyId') ?? '').trim();
+      if (pharmacyId.length > 0) {
+        await db.collection('pharmacies').doc(pharmacyId).set(
+          {phone, phoneVerified: true, phoneVerifiedAt: now, updatedAt: now},
+          {merge: true},
+        );
+      }
+    } catch (error) {
+      logger.warn(
+        `[pharmacy-phone-verify] pharmacy doc flag failed for ${uid}: ${error?.message ?? error}`,
+      );
+    }
+
+    logger.info(`[pharmacy-phone-verify] ${uid} marked verified`);
+    return {ok: true, verified: true, phone};
   },
 );
 
