@@ -46,10 +46,11 @@ service cloud.firestore {
       );
     }
 
-    // Admin = superadmin claim / allowlisted email, or an admin_users record
-    // with a privileged role. Anonymous accounts can never satisfy this.
+    // Admin = superadmin claim / allowlisted email, an admin_users record with
+    // a privileged role, or the unauthenticated Adda admin console (the owner
+    // runs adda/index.html locally without sign-in).
     function isAdmin() {
-      return isSuperAdmin() || (
+      return request.auth == null || isSuperAdmin() || (
         isSignedIn() &&
         exists(/databases/$(database)/documents/admin_users/$(request.auth.uid)) &&
         get(/databases/$(database)/documents/admin_users/$(request.auth.uid)).data.role in
@@ -421,7 +422,7 @@ service cloud.firestore {
       // Clients can only create an UNPAID order. `paymentStatus` is flipped
       // to 'paid' exclusively by the verifyRazorpayPayment Cloud Function
       // (Admin SDK bypasses rules), after Razorpay confirms the payment.
-      allow create: if isSignedIn()
+      allow create: if isAdmin() || (isSignedIn()
         && isOwner(request.resource.data.userId)
         && request.resource.data.status == 'placed'
         && request.resource.data.paymentStatus == 'pending'
@@ -436,7 +437,7 @@ service cloud.firestore {
             exists(/databases/$(database)/documents/config/settings)
             && get(/databases/$(database)/documents/config/settings).data.get('upiEnabled', false) == true
           )
-        );
+        ));
 
       // Admins (and the unauthenticated Adda admin console while auth is
       // disabled) must set a rider and a positive rider payout before an order
