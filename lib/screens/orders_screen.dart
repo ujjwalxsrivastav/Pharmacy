@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
+import '../models/medicine.dart';
 import '../providers/providers.dart';
 import '../services/database_service.dart';
 import '../services/order_contract.dart';
@@ -58,14 +59,17 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
     final ordersAsync = ref.watch(ordersStreamProvider);
+    final inventory = ref.watch(medicinesStreamProvider).valueOrNull;
     final db = ref.watch(databaseServiceProvider);
     final authUser = ref.watch(authUserProvider).valueOrNull;
 
     // The rider marks the pickup; this keeps the shop's stock truthful even if
     // the rider app writes nothing about stock. The order doc is the ledger,
     // so a settled order is skipped and nothing is ever counted twice.
-    ref.listen<AsyncValue<List<KlinixyOrder>>>(ordersStreamProvider,
-        (previous, next) {
+    ref.listen<AsyncValue<List<KlinixyOrder>>>(ordersStreamProvider, (
+      previous,
+      next,
+    ) {
       final orders = next.valueOrNull;
       if (orders == null) return;
       _settlePickupStock(orders, db, authUser?.uid ?? '');
@@ -75,7 +79,8 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     // order shown here.
     final visibleOrders = ordersAsync.valueOrNull;
     if (visibleOrders != null && visibleOrders.isNotEmpty) {
-      final ids = visibleOrders.where((o) => o.isOpen).map((o) => o.id).toList();
+      final ids =
+          visibleOrders.where((o) => o.isOpen).map((o) => o.id).toList();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         ref.read(seenOrdersProvider.notifier).markSeen(ids);
@@ -101,12 +106,16 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
             data: (orders) {
               final seen = ref.watch(seenOrdersProvider);
               final placedCount =
-                  orders.where((o) => o.isPlaced && !seen.contains(o.id)).length;
+                  orders
+                      .where((o) => o.isPlaced && !seen.contains(o.id))
+                      .length;
               if (placedCount == 0) return const SizedBox.shrink();
               return Container(
                 margin: const EdgeInsets.only(right: 16),
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 5,
+                ),
                 decoration: BoxDecoration(
                   color: AppColors.error.withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(20),
@@ -154,58 +163,68 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
               ),
               child: SingleChildScrollView(
                 scrollDirection: Axis.horizontal,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 10,
+                ),
                 child: Row(
-                  children: _filters.map((filter) {
-                    final isSelected = _selectedFilter == filter;
-                    final count = visibleOrders == null || filter == 'All'
-                        ? null
-                        : visibleOrders
-                            .where((o) => _matchesFilter(o, filter))
-                            .length;
-                    final label = (count != null && count > 0)
-                        ? '$filter ($count)'
-                        : filter;
+                  children:
+                      _filters.map((filter) {
+                        final isSelected = _selectedFilter == filter;
+                        final count =
+                            visibleOrders == null || filter == 'All'
+                                ? null
+                                : visibleOrders
+                                    .where((o) => _matchesFilter(o, filter))
+                                    .length;
+                        final label =
+                            (count != null && count > 0)
+                                ? '$filter ($count)'
+                                : filter;
 
-                    return Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: InkWell(
-                        onTap: () => setState(() => _selectedFilter = filter),
-                        borderRadius: BorderRadius.circular(20),
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 160),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 13,
-                            vertical: 7,
-                          ),
-                          decoration: BoxDecoration(
-                            color: isSelected
-                                ? AppColors.primary
-                                : colors.background,
+                        return Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: InkWell(
+                            onTap:
+                                () => setState(() => _selectedFilter = filter),
                             borderRadius: BorderRadius.circular(20),
-                            border: Border.all(
-                              color: isSelected
-                                  ? AppColors.primary
-                                  : colors.surfaceLight,
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 160),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 13,
+                                vertical: 7,
+                              ),
+                              decoration: BoxDecoration(
+                                color:
+                                    isSelected
+                                        ? AppColors.primary
+                                        : colors.background,
+                                borderRadius: BorderRadius.circular(20),
+                                border: Border.all(
+                                  color:
+                                      isSelected
+                                          ? AppColors.primary
+                                          : colors.surfaceLight,
+                                ),
+                              ),
+                              child: Text(
+                                label,
+                                style: GoogleFonts.inter(
+                                  fontSize: 12,
+                                  fontWeight:
+                                      isSelected
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
+                                  color:
+                                      isSelected
+                                          ? Colors.white
+                                          : colors.textSecondary,
+                                ),
+                              ),
                             ),
                           ),
-                          child: Text(
-                            label,
-                            style: GoogleFonts.inter(
-                              fontSize: 12,
-                              fontWeight: isSelected
-                                  ? FontWeight.w600
-                                  : FontWeight.w500,
-                              color: isSelected
-                                  ? Colors.white
-                                  : colors.textSecondary,
-                            ),
-                          ),
-                        ),
-                      ),
-                    );
-                  }).toList(),
+                        );
+                      }).toList(),
                 ),
               ),
             ),
@@ -214,9 +233,10 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
             Expanded(
               child: ordersAsync.when(
                 data: (allOrders) {
-                  final filteredOrders = allOrders
-                      .where((o) => _matchesFilter(o, _selectedFilter))
-                      .toList();
+                  final filteredOrders =
+                      allOrders
+                          .where((o) => _matchesFilter(o, _selectedFilter))
+                          .toList();
 
                   if (filteredOrders.isEmpty) {
                     return Center(
@@ -275,23 +295,23 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                         colors,
                         db,
                         authUser?.uid ?? '',
+                        inventory,
                       );
                     },
                   );
                 },
-                loading: () => const Center(
-                  child: CircularProgressIndicator(),
-                ),
-                error: (e, _) => Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Text(
-                      'Error loading orders: $e',
-                      textAlign: TextAlign.center,
-                      style: GoogleFonts.inter(color: AppColors.error),
+                loading: () => const Center(child: CircularProgressIndicator()),
+                error:
+                    (e, _) => Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Text(
+                          'Error loading orders: $e',
+                          textAlign: TextAlign.center,
+                          style: GoogleFonts.inter(color: AppColors.error),
+                        ),
+                      ),
                     ),
-                  ),
-                ),
               ),
             ),
           ],
@@ -306,11 +326,27 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     AppColors colors,
     DatabaseService? db,
     String currentUid,
+    List<Medicine>? inventory,
   ) {
+    // Stock check for new orders: every line must exist in this pharmacy's
+    // inventory with enough units. A missing line blocks Accept and offers
+    // Cancel Order instead.
+    final stockByLine = <int, Medicine?>{};
+    var hasStockIssue = false;
+    if (order.isPlaced && inventory != null) {
+      for (var i = 0; i < order.items.length; i++) {
+        final item = order.items[i];
+        final med = _resolveStock(inventory, item);
+        stockByLine[i] = med;
+        if (med == null || med.stock < item.quantity) hasStockIssue = true;
+      }
+    }
     final timeStr = DateFormat('dd MMM, hh:mm a').format(order.createdAt);
     final statusColor = _statusColor(order.status);
     final shortId =
-        order.id.length > 8 ? order.id.substring(0, 8).toUpperCase() : order.id.toUpperCase();
+        order.id.length > 8
+            ? order.id.substring(0, 8).toUpperCase()
+            : order.id.toUpperCase();
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
@@ -318,9 +354,10 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
         color: colors.surfaceCard,
         borderRadius: BorderRadius.circular(14),
         border: Border.all(
-          color: order.isPlaced
-              ? AppColors.primary.withValues(alpha: 0.45)
-              : colors.surfaceLight,
+          color:
+              order.isPlaced
+                  ? AppColors.primary.withValues(alpha: 0.45)
+                  : colors.surfaceLight,
           width: order.isPlaced ? 1.3 : 1,
         ),
       ),
@@ -333,8 +370,10 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
             child: Row(
               children: [
                 Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
                   decoration: BoxDecoration(
                     color: statusColor.withValues(alpha: 0.12),
                     borderRadius: BorderRadius.circular(6),
@@ -418,8 +457,10 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                     order.prescriptionUrl!.isNotEmpty) ...[
                   const SizedBox(height: 8),
                   Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 9,
+                      vertical: 5,
+                    ),
                     decoration: BoxDecoration(
                       color: AppColors.info.withValues(alpha: 0.1),
                       borderRadius: BorderRadius.circular(8),
@@ -459,21 +500,47 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
             ),
             child: Column(
               children: [
-                ...order.items.map((item) {
+                ...order.items.asMap().entries.map((entry) {
+                  final item = entry.value;
+                  final med = stockByLine[entry.key];
+                  final showStock = order.isPlaced && inventory != null;
+                  final inStock =
+                      showStock && med != null && med.stock >= item.quantity;
                   return Padding(
                     padding: const EdgeInsets.symmetric(vertical: 3),
                     child: Row(
                       children: [
                         Expanded(
-                          child: Text(
-                            item.medicineName,
-                            style: GoogleFonts.inter(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w500,
-                              color: colors.textPrimary,
-                            ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                item.medicineName,
+                                style: GoogleFonts.inter(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: colors.textPrimary,
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              if (showStock)
+                                Text(
+                                  inStock
+                                      ? 'In inventory: ${med.stock}'
+                                      : med == null
+                                      ? 'Not in inventory'
+                                      : 'Only ${med.stock} in inventory',
+                                  style: GoogleFonts.inter(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w600,
+                                    color:
+                                        inStock
+                                            ? AppColors.success
+                                            : AppColors.error,
+                                  ),
+                                ),
+                            ],
                           ),
                         ),
                         const SizedBox(width: 8),
@@ -544,8 +611,11 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
               ),
               child: Row(
                 children: [
-                  const Icon(Icons.info_outline_rounded,
-                      size: 15, color: AppColors.error),
+                  const Icon(
+                    Icons.info_outline_rounded,
+                    size: 15,
+                    color: AppColors.error,
+                  ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
@@ -566,78 +636,146 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
           if (order.isPlaced) ...[
             Padding(
               padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton(
-                      onPressed: () => _showRejectDialog(
-                        context,
-                        order.id,
-                        db,
-                        currentUid,
+              child:
+                  hasStockIssue
+                      ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppColors.error.withValues(alpha: 0.08),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Row(
+                              children: [
+                                const Icon(
+                                  Icons.warning_amber_rounded,
+                                  size: 16,
+                                  color: AppColors.error,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    'Some items are not in your inventory or have low stock. Cancel this order.',
+                                    style: GoogleFonts.inter(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: AppColors.error,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          ElevatedButton(
+                            onPressed:
+                                () => _handleStockCancel(
+                                  context,
+                                  order,
+                                  db,
+                                  currentUid,
+                                ),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: AppColors.error,
+                              foregroundColor: Colors.white,
+                              elevation: 0,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              padding: const EdgeInsets.symmetric(vertical: 11),
+                              minimumSize: const Size(0, 42),
+                            ),
+                            child: Text(
+                              'Cancel Order',
+                              style: GoogleFonts.inter(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      )
+                      : Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton(
+                              onPressed:
+                                  () => _showRejectDialog(
+                                    context,
+                                    order.id,
+                                    db,
+                                    currentUid,
+                                  ),
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: AppColors.error,
+                                side: BorderSide(
+                                  color: AppColors.error.withValues(
+                                    alpha: 0.45,
+                                  ),
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 11,
+                                ),
+                                minimumSize: const Size(0, 42),
+                              ),
+                              child: Text(
+                                'Reject',
+                                style: GoogleFonts.inter(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            flex: 2,
+                            child: ElevatedButton(
+                              onPressed:
+                                  () => _handleAcceptOrder(
+                                    context,
+                                    order,
+                                    db,
+                                    currentUid,
+                                  ),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: AppColors.primary,
+                                foregroundColor: Colors.white,
+                                elevation: 0,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 11,
+                                ),
+                                minimumSize: const Size(0, 42),
+                              ),
+                              child: Text(
+                                'Accept Order',
+                                style: GoogleFonts.inter(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: AppColors.error,
-                        side: BorderSide(
-                          color: AppColors.error.withValues(alpha: 0.45),
-                        ),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        padding: const EdgeInsets.symmetric(vertical: 11),
-                        minimumSize: const Size(0, 42),
-                      ),
-                      child: Text(
-                        'Reject',
-                        style: GoogleFonts.inter(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    flex: 2,
-                    child: ElevatedButton(
-                      onPressed: () => _handleAcceptOrder(
-                        context,
-                        order,
-                        db,
-                        currentUid,
-                      ),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: AppColors.primary,
-                        foregroundColor: Colors.white,
-                        elevation: 0,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        padding: const EdgeInsets.symmetric(vertical: 11),
-                        minimumSize: const Size(0, 42),
-                      ),
-                      child: Text(
-                        'Accept Order',
-                        style: GoogleFonts.inter(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
             ),
           ] else if (order.isAccepted) ...[
             Padding(
               padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
               child: ElevatedButton.icon(
-                onPressed: () => _handleMarkPacked(
-                  context,
-                  order.id,
-                  db,
-                  currentUid,
-                ),
+                onPressed:
+                    () => _handleMarkPacked(context, order.id, db, currentUid),
                 icon: const Icon(Icons.inventory_2_outlined, size: 16),
                 label: Text(
                   'Mark as Packed',
@@ -684,8 +822,8 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                       order.isOutForDelivery
                           ? 'Out for delivery'
                           : order.isPicked
-                              ? 'Picked up · Moving to delivery'
-                              : 'Rider assigned · Awaiting pickup',
+                          ? 'Picked up · Moving to delivery'
+                          : 'Rider assigned · Awaiting pickup',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: GoogleFonts.inter(
@@ -698,7 +836,9 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                   if (order.hasLeftPharmacy) ...[
                     const SizedBox(width: 8),
                     Text(
-                      order.stockDeducted ? '· Stock updated' : '· Updating stock…',
+                      order.stockDeducted
+                          ? '· Stock updated'
+                          : '· Updating stock…',
                       style: GoogleFonts.inter(
                         fontSize: 11,
                         color: colors.textSecondary,
@@ -750,9 +890,8 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     String uid,
   ) async {
     if (db == null) return;
-    final pending = orders
-        .where((o) => o.hasLeftPharmacy && !o.stockDeducted)
-        .toList();
+    final pending =
+        orders.where((o) => o.hasLeftPharmacy && !o.stockDeducted).toList();
     if (pending.isEmpty) return;
     for (final order in pending) {
       if (_settling.contains(order.id)) continue;
@@ -782,9 +921,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
       decoration: BoxDecoration(
         color: AppColors.primary.withValues(alpha: 0.05),
         borderRadius: const BorderRadius.vertical(bottom: Radius.circular(13)),
-        border: Border(
-          top: BorderSide(color: colors.surfaceLight),
-        ),
+        border: Border(top: BorderSide(color: colors.surfaceLight)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -843,8 +980,10 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                 ),
                 const SizedBox(width: 12),
                 Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 7,
+                  ),
                   decoration: BoxDecoration(
                     color: colors.surfaceCard,
                     borderRadius: BorderRadius.circular(10),
@@ -898,16 +1037,16 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                   style: GoogleFonts.inter(
                     fontSize: 11,
                     fontWeight: FontWeight.w600,
-                    color: _checkedItemCount(order) == order.items.length
-                        ? AppColors.success
-                        : colors.textSecondary,
+                    color:
+                        _checkedItemCount(order) == order.items.length
+                            ? AppColors.success
+                            : colors.textSecondary,
                   ),
                 ),
               ],
             ),
             ...order.items.asMap().entries.map((entry) {
-              final checked =
-                  _tally[order.id]?.contains(entry.key) ?? false;
+              final checked = _tally[order.id]?.contains(entry.key) ?? false;
               return CheckboxListTile(
                 value: checked,
                 dense: true,
@@ -923,14 +1062,15 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                     decoration: checked ? TextDecoration.lineThrough : null,
                   ),
                 ),
-                onChanged: (value) => setState(() {
-                  final set = _tally.putIfAbsent(order.id, () => <int>{});
-                  if (value == true) {
-                    set.add(entry.key);
-                  } else {
-                    set.remove(entry.key);
-                  }
-                }),
+                onChanged:
+                    (value) => setState(() {
+                      final set = _tally.putIfAbsent(order.id, () => <int>{});
+                      if (value == true) {
+                        set.add(entry.key);
+                      } else {
+                        set.remove(entry.key);
+                      }
+                    }),
               );
             }),
           ],
@@ -939,8 +1079,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     );
   }
 
-  int _checkedItemCount(KlinixyOrder order) =>
-      _tally[order.id]?.length ?? 0;
+  int _checkedItemCount(KlinixyOrder order) => _tally[order.id]?.length ?? 0;
 
   /// Shop-facing status name. The raw Firestore value is never shown.
   String _statusLabel(KlinixyOrder order) {
@@ -990,6 +1129,86 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     }
   }
 
+  /// Resolves an order line to this pharmacy's stock row (id or name match).
+  Medicine? _resolveStock(List<Medicine> inventory, OrderItem item) {
+    String norm(String v) =>
+        v.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '');
+    final candidates = [
+      if (item.productId?.isNotEmpty ?? false) item.productId!,
+      item.medicineId,
+      item.medicineName,
+    ];
+    for (final cand in candidates) {
+      final key = norm(cand);
+      if (key.isEmpty) continue;
+      for (final med in inventory) {
+        if (norm(med.id) == key || norm(med.name) == key) return med;
+      }
+    }
+    return null;
+  }
+
+  /// Cancels a new order when the stock check finds items missing from the
+  /// inventory. Uses the reject path with a fixed reason so the customer and
+  /// the other apps see the order closed.
+  Future<void> _handleStockCancel(
+    BuildContext context,
+    KlinixyOrder order,
+    DatabaseService? db,
+    String uid,
+  ) async {
+    if (db == null) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder:
+          (ctx) => AlertDialog(
+            title: const Text('Cancel Order'),
+            content: const Text(
+              'Some items are not in your inventory. Cancel this order?',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Keep'),
+              ),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppColors.error,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Cancel Order'),
+              ),
+            ],
+          ),
+    );
+    if (ok != true) return;
+    try {
+      await db.rejectOrder(
+        orderId: order.id,
+        reason: 'Out of stock — item not available in inventory',
+        byUid: uid,
+      );
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Order cancelled — item not in inventory.'),
+            backgroundColor: AppColors.warning,
+          ),
+        );
+      }
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Failed to cancel order: $e'),
+            backgroundColor: AppColors.error,
+          ),
+        );
+      }
+    }
+  }
+
   Future<void> _handleAcceptOrder(
     BuildContext context,
     KlinixyOrder order,
@@ -1003,7 +1222,8 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text(
-                'Order confirmed. Riders can see it now. Stock updated.'),
+              'Order confirmed. Riders can see it now. Stock updated.',
+            ),
             backgroundColor: AppColors.success,
           ),
         );
@@ -1012,16 +1232,17 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
       if (context.mounted) {
         showDialog(
           context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('Cannot Accept Order'),
-            content: Text('$e'),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text('OK'),
+          builder:
+              (ctx) => AlertDialog(
+                title: const Text('Cannot Accept Order'),
+                content: Text('$e'),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    child: const Text('OK'),
+                  ),
+                ],
               ),
-            ],
-          ),
         );
       }
     }
@@ -1074,86 +1295,98 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
 
     showDialog(
       context: context,
-      builder: (dlgCtx) => StatefulBuilder(
-        builder: (ctx, setDlgState) => AlertDialog(
-          title: Text(
-            'Reject Order',
-            style: GoogleFonts.inter(fontWeight: FontWeight.w700),
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'Please select a mandatory reason for rejecting this customer order:',
-                style: GoogleFonts.inter(fontSize: 12),
-              ),
-              const SizedBox(height: 12),
-              DropdownButtonFormField<String>(
-                initialValue: selectedReason,
-                items: options
-                    .map((o) => DropdownMenuItem(value: o, child: Text(o)))
-                    .toList(),
-                onChanged: (v) => setDlgState(() => selectedReason = v!),
-              ),
-              const SizedBox(height: 12),
-              TextFormField(
-                controller: reasonCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Additional Notes / Explanation *',
-                  hintText: 'e.g. Paracetamol batch exhausted',
-                ),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dlgCtx),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppColors.error,
-                foregroundColor: Colors.white,
-              ),
-              onPressed: () async {
-                final reason = reasonCtrl.text.trim().isNotEmpty
-                    ? '$selectedReason: ${reasonCtrl.text.trim()}'
-                    : selectedReason;
+      builder:
+          (dlgCtx) => StatefulBuilder(
+            builder:
+                (ctx, setDlgState) => AlertDialog(
+                  title: Text(
+                    'Reject Order',
+                    style: GoogleFonts.inter(fontWeight: FontWeight.w700),
+                  ),
+                  content: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Please select a mandatory reason for rejecting this customer order:',
+                        style: GoogleFonts.inter(fontSize: 12),
+                      ),
+                      const SizedBox(height: 12),
+                      DropdownButtonFormField<String>(
+                        initialValue: selectedReason,
+                        items:
+                            options
+                                .map(
+                                  (o) => DropdownMenuItem(
+                                    value: o,
+                                    child: Text(o),
+                                  ),
+                                )
+                                .toList(),
+                        onChanged:
+                            (v) => setDlgState(() => selectedReason = v!),
+                      ),
+                      const SizedBox(height: 12),
+                      TextFormField(
+                        controller: reasonCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Additional Notes / Explanation *',
+                          hintText: 'e.g. Paracetamol batch exhausted',
+                        ),
+                      ),
+                    ],
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(dlgCtx),
+                      child: const Text('Cancel'),
+                    ),
+                    ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppColors.error,
+                        foregroundColor: Colors.white,
+                      ),
+                      onPressed: () async {
+                        final reason =
+                            reasonCtrl.text.trim().isNotEmpty
+                                ? '$selectedReason: ${reasonCtrl.text.trim()}'
+                                : selectedReason;
 
-                Navigator.pop(dlgCtx);
-                if (db != null) {
-                  try {
-                    await db.rejectOrder(
-                      orderId: orderId,
-                      reason: reason,
-                      byUid: uid,
-                    );
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text('Order rejected with reason logged.'),
-                          backgroundColor: AppColors.warning,
-                        ),
-                      );
-                    }
-                  } catch (e) {
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text('Failed to reject order: $e'),
-                          backgroundColor: AppColors.error,
-                        ),
-                      );
-                    }
-                  }
-                }
-              },
-              child: const Text('Reject Order'),
-            ),
-          ],
-        ),
-      ),
+                        Navigator.pop(dlgCtx);
+                        if (db != null) {
+                          try {
+                            await db.rejectOrder(
+                              orderId: orderId,
+                              reason: reason,
+                              byUid: uid,
+                            );
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text(
+                                    'Order rejected with reason logged.',
+                                  ),
+                                  backgroundColor: AppColors.warning,
+                                ),
+                              );
+                            }
+                          } catch (e) {
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text('Failed to reject order: $e'),
+                                  backgroundColor: AppColors.error,
+                                ),
+                              );
+                            }
+                          }
+                        }
+                      },
+                      child: const Text('Reject Order'),
+                    ),
+                  ],
+                ),
+          ),
     );
   }
 }
