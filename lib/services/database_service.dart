@@ -1,4 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/medicine.dart';
 import '../models/catalogue_medicine.dart';
@@ -636,6 +637,38 @@ class DatabaseService {
   }) async {
     final orderRef = _db.collection('orders').doc(order.id);
 
+    // 1. Move the order to `confirmed` first so riders can see and claim it.
+    //    This is the only write whose failure blocks the approval.
+    await orderRef.update({
+      'status': 'confirmed',
+      'acceptedAt': FieldValue.serverTimestamp(),
+      'confirmedAt': FieldValue.serverTimestamp(),
+      'updatedAt': FieldValue.serverTimestamp(),
+      'statusHistory.confirmed': FieldValue.serverTimestamp(),
+    });
+
+    // 2. Deduct stock immediately. This is best effort: if the stock row is
+    //    missing or low, the order still stays confirmed and pickup stock
+    //    settlement retries later (stockDeducted stays false).
+    try {
+      final deducted = await _deductStockForOrder(order, byUid);
+      if (deducted) {
+        await orderRef.update({
+          'stockDeducted': true,
+          'stockDeductedAt': FieldValue.serverTimestamp(),
+        });
+      }
+    } catch (e) {
+      debugPrint('Stock deduction on accept failed: $e');
+    }
+  }
+
+  /// Resolves each ordered line to this pharmacy's stock document and takes
+  /// the quantity off the shelf. Never throws for low stock: the count clamps
+  /// at zero. Returns true when at least one stock row was updated.
+  Future<bool> _deductStockForOrder(KlinixyOrder order, String byUid) async {
+    if (order.items.isEmpty) return false;
+
     // Map medicine name (lowercased, cleaned) → stock doc id, so orders whose
     // productId is a random Firestore id can still find the stock row.
     final stockByName = <String, String>{};
@@ -645,8 +678,8 @@ class DatabaseService {
         final data = doc.data();
         final name = ((data['name'] ?? '') as String).toLowerCase().trim();
         if (name.isNotEmpty) stockByName[name] = doc.id;
-        // Also index the doc id itself (lowercase, no separators).
-        stockByName[doc.id.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '')] = doc.id;
+        stockByName[
+            doc.id.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '')] = doc.id;
       }
     } catch (_) {}
 
@@ -658,59 +691,51 @@ class DatabaseService {
       ];
       for (final cand in candidates) {
         final key = cand.toLowerCase().trim();
-        if (stockByName.containsKey(key)) {
-          return stockByName[key]!;
-        }
+        if (stockByName.containsKey(key)) return stockByName[key]!;
         final slug = cand.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '');
-        if (stockByName.containsKey(slug)) {
-          return stockByName[slug]!;
-        }
+        if (stockByName.containsKey(slug)) return stockByName[slug]!;
       }
-      // Fall back to productId / medicineId as before.
       return item.productId ?? item.medicineId;
     }
 
+    final requiredByStockId = <String, int>{};
+    for (final item in order.items) {
+      final prodId = resolveStockId(item);
+      if (prodId.isEmpty) continue;
+      requiredByStockId[prodId] =
+          (requiredByStockId[prodId] ?? 0) + item.quantity;
+    }
+    if (requiredByStockId.isEmpty) return false;
+
+    var didWork = false;
     await _db.runTransaction((transaction) async {
-      // 1. Verify and check stock for each item
-      for (final item in order.items) {
-        final prodId = resolveStockId(item);
-        final stockDocRef =
-            _rootPharmacyRef.collection('stock').doc(prodId);
-        final stockSnap = await transaction.get(stockDocRef);
-        if (stockSnap.exists && stockSnap.data() != null) {
-          final currentStock =
-              ((stockSnap.data()!['stock'] ?? 0) as num).toInt();
-          if (currentStock < item.quantity) {
-            throw Exception(
-                'Insufficient stock for ${item.medicineName}. Available: $currentStock, Required: ${item.quantity}');
-          }
-        }
+      // All reads first (Firestore forbids reads after writes).
+      final snapshots = <String, DocumentSnapshot>{};
+      for (final stockId in requiredByStockId.keys) {
+        snapshots[stockId] = await transaction.get(
+            _rootPharmacyRef.collection('stock').doc(stockId));
       }
-
-      // 2. Deduct stock immediately when the order is accepted.
-      // This keeps the pharmacy's live inventory in sync right away.
-      for (final item in order.items) {
-        final prodId = resolveStockId(item);
-        final stockDocRef =
-            _rootPharmacyRef.collection('stock').doc(prodId);
-        final stockSnap = await transaction.get(stockDocRef);
-        if (stockSnap.exists && stockSnap.data() != null) {
-          final currentStock =
-              ((stockSnap.data()!['stock'] ?? 0) as num).toInt();
-          final nextStock = (currentStock - item.quantity) < 0 ? 0 : currentStock - item.quantity;
-          transaction.update(stockDocRef, {'stock': nextStock});
-        }
+      // Then all writes.
+      for (final entry in requiredByStockId.entries) {
+        final snap = snapshots[entry.key]!;
+        if (!snap.exists) continue;
+        final data = snap.data() as Map<String, dynamic>? ?? {};
+        final current =
+            ((data['stock'] ?? data['stockCount'] ?? 0) as num).toInt();
+        final next = (current - entry.value) < 0 ? 0 : current - entry.value;
+        transaction.update(snap.reference, {
+          'stock': next,
+          'stockCount': next,
+          'quantity': next,
+          'inStock': next > 0,
+          'available': next > 0,
+          'updatedAt': FieldValue.serverTimestamp(),
+          'updatedBy': byUid,
+        });
+        didWork = true;
       }
-
-      // 3. Update order state.
-      transaction.update(orderRef, {
-        'status': 'accepted',
-        'stockDeducted': true,
-        'acceptedAt': FieldValue.serverTimestamp(),
-        'updatedAt': FieldValue.serverTimestamp(),
-        'statusHistory.accepted': FieldValue.serverTimestamp(),
-      });
     });
+    return didWork;
   }
 
   Future<void> rejectOrder({
@@ -765,17 +790,29 @@ class DatabaseService {
       }
       if (lines.isEmpty) return;
 
+      // Read every stock row first (Firestore forbids reads after writes).
+      final rootSnaps = <String, DocumentSnapshot>{};
+      final nestedSnaps = <String, DocumentSnapshot>{};
+      for (final id in lines.keys) {
+        rootSnaps[id] =
+            await transaction.get(_rootPharmacyRef.collection('stock').doc(id));
+        if (_nestedPharmacyRef.path != _rootPharmacyRef.path) {
+          nestedSnaps[id] =
+              await transaction.get(_nestedPharmacyRef.collection('stock').doc(id));
+        }
+      }
+
+      // Then apply all deductions.
       for (final entry in lines.entries) {
-        final rootRef = _rootPharmacyRef.collection('stock').doc(entry.key);
-        final rootSnap = await transaction.get(rootRef);
+        final rootSnap = rootSnaps[entry.key]!;
         if (rootSnap.exists) {
+          final rootData = rootSnap.data() as Map<String, dynamic>? ?? {};
           final current =
-              ((rootSnap.data()?['stock'] ?? rootSnap.data()?['stockCount'] ?? 0)
-                      as num)
+              ((rootData['stock'] ?? rootData['stockCount'] ?? 0) as num)
                   .toInt();
           // Never below zero: a race for the last unit clamps and is flagged.
           final next = (current - entry.value) < 0 ? 0 : current - entry.value;
-          transaction.update(rootRef, {
+          transaction.update(rootSnap.reference, {
             'stock': next,
             'stockCount': next,
             'quantity': next,
@@ -786,25 +823,22 @@ class DatabaseService {
           });
         }
 
-        if (_nestedPharmacyRef.path != _rootPharmacyRef.path) {
-          final nestedRef = _nestedPharmacyRef.collection('stock').doc(entry.key);
-          final nestedSnap = await transaction.get(nestedRef);
-          if (nestedSnap.exists) {
-            final current =
-                ((nestedSnap.data()?['stock'] ?? nestedSnap.data()?['stockCount'] ?? 0)
-                        as num)
-                    .toInt();
-            final next = (current - entry.value) < 0 ? 0 : current - entry.value;
-            transaction.update(nestedRef, {
-              'stock': next,
-              'stockCount': next,
-              'quantity': next,
-              'inStock': next > 0,
-              'available': next > 0,
-              'updatedAt': FieldValue.serverTimestamp(),
-              'updatedBy': byUid,
-            });
-          }
+        final nestedSnap = nestedSnaps[entry.key];
+        if (nestedSnap != null && nestedSnap.exists) {
+          final nestedData = nestedSnap.data() as Map<String, dynamic>? ?? {};
+          final current =
+              ((nestedData['stock'] ?? nestedData['stockCount'] ?? 0) as num)
+                  .toInt();
+          final next = (current - entry.value) < 0 ? 0 : current - entry.value;
+          transaction.update(nestedSnap.reference, {
+            'stock': next,
+            'stockCount': next,
+            'quantity': next,
+            'inStock': next > 0,
+            'available': next > 0,
+            'updatedAt': FieldValue.serverTimestamp(),
+            'updatedBy': byUid,
+          });
         }
       }
 

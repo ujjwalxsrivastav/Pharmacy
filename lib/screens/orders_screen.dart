@@ -24,15 +24,35 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
   /// Orders whose stock settlement is running, so two snapshots never race.
   final Set<String> _settling = {};
 
-  final List<String> _filters = [
+  static const List<String> _filters = [
     'All',
     'Placed',
-    'Accepted',
+    'Confirmed',
     'Packed',
     'In Transit',
     'Delivered',
     'Rejected',
   ];
+
+  bool _matchesFilter(KlinixyOrder order, String filter) {
+    switch (filter) {
+      case 'Placed':
+        return order.isPlaced;
+      case 'Confirmed':
+        return order.isAccepted;
+      case 'Packed':
+        return order.isPacked && !order.hasLeftPharmacy;
+      case 'In Transit':
+        return order.isRiderAssigned || order.hasLeftPharmacy;
+      case 'Delivered':
+        return order.isDelivered;
+      case 'Rejected':
+        return order.isRejected || order.isCancelled;
+      case 'All':
+      default:
+        return true;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -63,11 +83,18 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     }
 
     return Scaffold(
-      backgroundColor: colors.surface,
+      backgroundColor: colors.background,
       appBar: AppBar(
+        backgroundColor: colors.surface,
+        elevation: 0,
+        scrolledUnderElevation: 0,
         title: Text(
-          'Online Orders Inbox',
-          style: GoogleFonts.inter(fontWeight: FontWeight.w700, fontSize: 18),
+          'Orders',
+          style: GoogleFonts.inter(
+            fontWeight: FontWeight.w700,
+            fontSize: 19,
+            color: colors.textPrimary,
+          ),
         ),
         actions: [
           ordersAsync.when(
@@ -78,20 +105,26 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
               if (placedCount == 0) return const SizedBox.shrink();
               return Container(
                 margin: const EdgeInsets.only(right: 16),
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                 decoration: BoxDecoration(
-                  color: AppColors.error.withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: AppColors.error.withValues(alpha: 0.3)),
+                  color: AppColors.error.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(20),
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(Icons.notifications_active_rounded,
-                        color: AppColors.error, size: 14),
-                    const SizedBox(width: 4),
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: const BoxDecoration(
+                        color: AppColors.error,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
                     Text(
-                      '$placedCount Pending',
+                      '$placedCount new',
                       style: GoogleFonts.inter(
                         fontSize: 12,
                         fontWeight: FontWeight.w700,
@@ -110,89 +143,129 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
       body: SafeArea(
         child: Column(
           children: [
-            // Filter Chips
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              child: Row(
-                children: _filters.map((filter) {
-                  final isSelected = _selectedFilter == filter;
-                  return Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: FilterChip(
-                      selected: isSelected,
-                      label: Text(filter),
-                      labelStyle: GoogleFonts.inter(
-                        fontSize: 12,
-                        fontWeight:
-                            isSelected ? FontWeight.w700 : FontWeight.w500,
-                        color: isSelected ? Colors.white : colors.textSecondary,
+            // Clean horizontal filter tabs
+            Container(
+              width: double.infinity,
+              decoration: BoxDecoration(
+                color: colors.surface,
+                border: Border(
+                  bottom: BorderSide(color: colors.surfaceLight, width: 1),
+                ),
+              ),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                child: Row(
+                  children: _filters.map((filter) {
+                    final isSelected = _selectedFilter == filter;
+                    final count = visibleOrders == null || filter == 'All'
+                        ? null
+                        : visibleOrders
+                            .where((o) => _matchesFilter(o, filter))
+                            .length;
+                    final label = (count != null && count > 0)
+                        ? '$filter ($count)'
+                        : filter;
+
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: InkWell(
+                        onTap: () => setState(() => _selectedFilter = filter),
+                        borderRadius: BorderRadius.circular(20),
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 160),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 13,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            color: isSelected
+                                ? AppColors.primary
+                                : colors.background,
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(
+                              color: isSelected
+                                  ? AppColors.primary
+                                  : colors.surfaceLight,
+                            ),
+                          ),
+                          child: Text(
+                            label,
+                            style: GoogleFonts.inter(
+                              fontSize: 12,
+                              fontWeight: isSelected
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                              color: isSelected
+                                  ? Colors.white
+                                  : colors.textSecondary,
+                            ),
+                          ),
+                        ),
                       ),
-                      backgroundColor: colors.surfaceCard,
-                      selectedColor: AppColors.primary,
-                      checkmarkColor: Colors.white,
-                      onSelected: (_) => setState(() => _selectedFilter = filter),
-                    ),
-                  );
-                }).toList(),
+                    );
+                  }).toList(),
+                ),
               ),
             ),
-            const Divider(height: 1),
 
             // Orders list
             Expanded(
               child: ordersAsync.when(
                 data: (allOrders) {
-                  final filteredOrders = allOrders.where((order) {
-                    if (_selectedFilter == 'All') return true;
-                    if (_selectedFilter == 'Placed') return order.isPlaced;
-                    if (_selectedFilter == 'Accepted') return order.isAccepted;
-                    if (_selectedFilter == 'Packed') {
-                      return order.isPacked && !order.hasLeftPharmacy;
-                    }
-                    if (_selectedFilter == 'In Transit') {
-                      return order.isRiderAssigned || order.hasLeftPharmacy;
-                    }
-                    if (_selectedFilter == 'Delivered') return order.isDelivered;
-                    if (_selectedFilter == 'Rejected') {
-                      return order.isRejected || order.isCancelled;
-                    }
-                    return true;
-                  }).toList();
+                  final filteredOrders = allOrders
+                      .where((o) => _matchesFilter(o, _selectedFilter))
+                      .toList();
 
                   if (filteredOrders.isEmpty) {
                     return Center(
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(Icons.inbox_outlined,
-                              size: 54, color: colors.textHint),
-                          const SizedBox(height: 12),
-                          Text(
-                            _selectedFilter == 'All'
-                                ? 'No online orders received yet'
-                                : 'No orders in "$_selectedFilter" state',
-                            style: GoogleFonts.inter(
-                              fontSize: 15,
-                              fontWeight: FontWeight.w600,
-                              color: colors.textPrimary,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 32),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Container(
+                              width: 64,
+                              height: 64,
+                              decoration: BoxDecoration(
+                                color: colors.surfaceLight,
+                                shape: BoxShape.circle,
+                              ),
+                              child: Icon(
+                                Icons.inbox_outlined,
+                                size: 28,
+                                color: colors.textHint,
+                              ),
                             ),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            'Incoming customer orders will appear here in real time.',
-                            style: GoogleFonts.inter(
-                              fontSize: 12,
-                              color: colors.textSecondary,
+                            const SizedBox(height: 14),
+                            Text(
+                              _selectedFilter == 'All'
+                                  ? 'No online orders yet'
+                                  : 'No $_selectedFilter orders',
+                              style: GoogleFonts.inter(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                                color: colors.textPrimary,
+                              ),
                             ),
-                          ),
-                        ],
+                            const SizedBox(height: 4),
+                            Text(
+                              'Incoming customer orders will appear here in real time.',
+                              textAlign: TextAlign.center,
+                              style: GoogleFonts.inter(
+                                fontSize: 12.5,
+                                color: colors.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     );
                   }
 
                   return ListView.builder(
-                    padding: const EdgeInsets.all(16),
+                    padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
                     itemCount: filteredOrders.length,
                     itemBuilder: (context, index) {
                       final order = filteredOrders[index];
@@ -210,9 +283,13 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                   child: CircularProgressIndicator(),
                 ),
                 error: (e, _) => Center(
-                  child: Text(
-                    'Error loading orders: $e',
-                    style: GoogleFonts.inter(color: AppColors.error),
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Text(
+                      'Error loading orders: $e',
+                      textAlign: TextAlign.center,
+                      style: GoogleFonts.inter(color: AppColors.error),
+                    ),
                   ),
                 ),
               ),
@@ -232,34 +309,27 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
   ) {
     final timeStr = DateFormat('dd MMM, hh:mm a').format(order.createdAt);
     final statusColor = _statusColor(order.status);
+    final shortId =
+        order.id.length > 8 ? order.id.substring(0, 8).toUpperCase() : order.id.toUpperCase();
 
     return Container(
-      margin: const EdgeInsets.only(bottom: 16),
+      margin: const EdgeInsets.only(bottom: 12),
       decoration: BoxDecoration(
         color: colors.surfaceCard,
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(14),
         border: Border.all(
           color: order.isPlaced
-              ? AppColors.primary.withValues(alpha: 0.5)
+              ? AppColors.primary.withValues(alpha: 0.45)
               : colors.surfaceLight,
-          width: order.isPlaced ? 1.5 : 1,
+          width: order.isPlaced ? 1.3 : 1,
         ),
-        boxShadow: order.isPlaced
-            ? [
-                BoxShadow(
-                  color: AppColors.primary.withValues(alpha: 0.08),
-                  blurRadius: 10,
-                  offset: const Offset(0, 4),
-                )
-              ]
-            : null,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Order Header
+          // Header: status pill + order ID + timestamp
           Padding(
-            padding: const EdgeInsets.all(16),
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
             child: Row(
               children: [
                 Container(
@@ -270,7 +340,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                     borderRadius: BorderRadius.circular(6),
                   ),
                   child: Text(
-                    _statusLabel(order).toUpperCase(),
+                    _statusLabel(order),
                     style: GoogleFonts.inter(
                       fontSize: 11,
                       fontWeight: FontWeight.w700,
@@ -280,11 +350,11 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                 ),
                 const SizedBox(width: 8),
                 Text(
-                  '#${order.id.length > 8 ? order.id.substring(0, 8) : order.id}',
+                  '#$shortId',
                   style: GoogleFonts.robotoMono(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                    color: colors.textPrimary,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: colors.textSecondary,
                   ),
                 ),
                 const Spacer(),
@@ -292,37 +362,37 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                   timeStr,
                   style: GoogleFonts.inter(
                     fontSize: 11,
-                    color: colors.textSecondary,
+                    color: colors.textHint,
                   ),
                 ),
               ],
             ),
           ),
-          const Divider(height: 1),
 
-          // Customer Info
+          // Customer & delivery address
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Row(
                   children: [
-                    const Icon(Icons.person_pin_circle_outlined,
-                        size: 16, color: AppColors.primary),
-                    const SizedBox(width: 6),
-                    Text(
-                      order.customerName,
-                      style: GoogleFonts.inter(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: colors.textPrimary,
+                    Expanded(
+                      child: Text(
+                        order.customerName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: GoogleFonts.inter(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: colors.textPrimary,
+                        ),
                       ),
                     ),
                     if (order.customerPhone.isNotEmpty) ...[
                       const SizedBox(width: 8),
                       Text(
-                        '(${order.customerPhone})',
+                        order.customerPhone,
                         style: GoogleFonts.inter(
                           fontSize: 12,
                           color: colors.textSecondary,
@@ -332,12 +402,46 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                   ],
                 ),
                 if (order.deliveryAddress.isNotEmpty) ...[
-                  const SizedBox(height: 4),
+                  const SizedBox(height: 3),
                   Text(
                     order.deliveryAddress,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
                     style: GoogleFonts.inter(
                       fontSize: 12,
                       color: colors.textSecondary,
+                      height: 1.35,
+                    ),
+                  ),
+                ],
+                if (order.prescriptionUrl != null &&
+                    order.prescriptionUrl!.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: AppColors.info.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.description_outlined,
+                          size: 14,
+                          color: AppColors.info,
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          'Prescription attached',
+                          style: GoogleFonts.inter(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: AppColors.info,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ],
@@ -345,123 +449,83 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
             ),
           ),
 
-          // Prescription indicator if available
-          if (order.prescriptionUrl != null &&
-              order.prescriptionUrl!.isNotEmpty) ...[
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-              child: Container(
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: AppColors.accent.withValues(alpha: 0.08),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(Icons.receipt_long_outlined,
-                        size: 16, color: AppColors.accent),
-                    const SizedBox(width: 6),
-                    Text(
-                      'Prescription Attached',
-                      style: GoogleFonts.inter(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: AppColors.accent,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ],
-
-          // Items Table
+          // Items & total inside a crisp inner container
           Container(
-            color: colors.surfaceLight.withValues(alpha: 0.3),
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            margin: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: colors.background,
+              borderRadius: BorderRadius.circular(10),
+            ),
             child: Column(
-              children: order.items.map((item) {
-                return Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 3),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        flex: 5,
-                        child: Text(
-                          item.medicineName,
-                          style: GoogleFonts.inter(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w500,
-                            color: colors.textPrimary,
+              children: [
+                ...order.items.map((item) {
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 3),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            item.medicineName,
+                            style: GoogleFonts.inter(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w500,
+                              color: colors.textPrimary,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                           ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
                         ),
-                      ),
-                      Expanded(
-                        flex: 2,
-                        child: Text(
-                          'x${item.quantity}',
-                          textAlign: TextAlign.center,
+                        const SizedBox(width: 8),
+                        Text(
+                          '×${item.quantity}',
                           style: GoogleFonts.inter(
                             fontSize: 12,
                             color: colors.textSecondary,
                           ),
                         ),
-                      ),
-                      Expanded(
-                        flex: 3,
-                        child: Text(
-                          '₹${item.totalPrice.toStringAsFixed(2)}',
-                          textAlign: TextAlign.right,
+                        const SizedBox(width: 12),
+                        Text(
+                          '₹${item.totalPrice.toStringAsFixed(0)}',
                           style: GoogleFonts.inter(
-                            fontSize: 12,
+                            fontSize: 12.5,
                             fontWeight: FontWeight.w600,
                             color: colors.textPrimary,
                           ),
                         ),
-                      ),
-                    ],
-                  ),
-                );
-              }).toList(),
-            ),
-          ),
-
-          // Payment & Total
-          Padding(
-            padding: const EdgeInsets.all(16),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '${order.paymentMethod.toUpperCase()} (${order.paymentStatus})',
-                      style: GoogleFonts.inter(
-                        fontSize: 11,
-                        color: colors.textSecondary,
-                        fontWeight: FontWeight.w500,
-                      ),
+                      ],
                     ),
-                    if (order.deliveryFee > 0)
-                      Text(
-                        'Incl. ₹${order.deliveryFee.toStringAsFixed(0)} delivery fee',
+                  );
+                }),
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 7),
+                  child: Divider(height: 1, color: colors.surfaceLight),
+                ),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '${order.paymentMethod.toUpperCase()} · ${order.paymentStatus}'
+                        '${order.deliveryFee > 0 ? '  ·  +₹${order.deliveryFee.toStringAsFixed(0)} del' : ''}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: GoogleFonts.inter(
-                          fontSize: 10,
-                          color: colors.textHint,
+                          fontSize: 11.5,
+                          color: colors.textSecondary,
+                          fontWeight: FontWeight.w500,
                         ),
                       ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      '₹${order.total.toStringAsFixed(2)}',
+                      style: GoogleFonts.inter(
+                        fontSize: 15.5,
+                        fontWeight: FontWeight.w700,
+                        color: colors.textPrimary,
+                      ),
+                    ),
                   ],
-                ),
-                Text(
-                  '₹${order.total.toStringAsFixed(2)}',
-                  style: GoogleFonts.inter(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w800,
-                    color: AppColors.primary,
-                  ),
                 ),
               ],
             ),
@@ -472,25 +536,24 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
               order.rejectionReason != null &&
               order.rejectionReason!.isNotEmpty) ...[
             Container(
-              margin: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-              padding: const EdgeInsets.all(10),
+              margin: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               decoration: BoxDecoration(
                 color: AppColors.error.withValues(alpha: 0.08),
                 borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: AppColors.error.withValues(alpha: 0.2)),
               ),
               child: Row(
                 children: [
-                  const Icon(Icons.error_outline,
-                      size: 16, color: AppColors.error),
+                  const Icon(Icons.info_outline_rounded,
+                      size: 15, color: AppColors.error),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Rejection Reason: ${order.rejectionReason}',
+                      order.rejectionReason!,
                       style: GoogleFonts.inter(
-                        fontSize: 11,
+                        fontSize: 11.5,
                         color: AppColors.error,
-                        fontWeight: FontWeight.w600,
+                        fontWeight: FontWeight.w500,
                       ),
                     ),
                   ),
@@ -499,58 +562,66 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
             ),
           ],
 
-          // Action Buttons
+          // Action buttons / handover / status strip
           if (order.isPlaced) ...[
-            const Divider(height: 1),
             Padding(
-              padding: const EdgeInsets.all(12),
+              padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
               child: Row(
                 children: [
                   Expanded(
-                    child: OutlinedButton.icon(
+                    child: OutlinedButton(
                       onPressed: () => _showRejectDialog(
                         context,
                         order.id,
                         db,
                         currentUid,
                       ),
-                      icon: const Icon(Icons.close_rounded,
-                          size: 16, color: AppColors.error),
-                      label: Text(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: AppColors.error,
+                        side: BorderSide(
+                          color: AppColors.error.withValues(alpha: 0.45),
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        padding: const EdgeInsets.symmetric(vertical: 11),
+                        minimumSize: const Size(0, 42),
+                      ),
+                      child: Text(
                         'Reject',
                         style: GoogleFonts.inter(
                           fontSize: 13,
                           fontWeight: FontWeight.w600,
-                          color: AppColors.error,
                         ),
-                      ),
-                      style: OutlinedButton.styleFrom(
-                        side: const BorderSide(color: AppColors.error),
-                        padding: const EdgeInsets.symmetric(vertical: 12),
                       ),
                     ),
                   ),
-                  const SizedBox(width: 12),
+                  const SizedBox(width: 10),
                   Expanded(
-                    child: ElevatedButton.icon(
+                    flex: 2,
+                    child: ElevatedButton(
                       onPressed: () => _handleAcceptOrder(
                         context,
                         order,
                         db,
                         currentUid,
                       ),
-                      icon: const Icon(Icons.check_rounded, size: 16),
-                      label: Text(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppColors.primary,
+                        foregroundColor: Colors.white,
+                        elevation: 0,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        padding: const EdgeInsets.symmetric(vertical: 11),
+                        minimumSize: const Size(0, 42),
+                      ),
+                      child: Text(
                         'Accept Order',
                         style: GoogleFonts.inter(
                           fontSize: 13,
                           fontWeight: FontWeight.w600,
                         ),
-                      ),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: AppColors.primary,
-                        foregroundColor: Colors.white,
-                        padding: const EdgeInsets.symmetric(vertical: 12),
                       ),
                     ),
                   ),
@@ -558,9 +629,8 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
               ),
             ),
           ] else if (order.isAccepted) ...[
-            const Divider(height: 1),
             Padding(
-              padding: const EdgeInsets.all(12),
+              padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
               child: ElevatedButton.icon(
                 onPressed: () => _handleMarkPacked(
                   context,
@@ -570,16 +640,21 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                 ),
                 icon: const Icon(Icons.inventory_2_outlined, size: 16),
                 label: Text(
-                  'Mark Order as Packed',
+                  'Mark as Packed',
                   style: GoogleFonts.inter(
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: AppColors.accent,
+                  backgroundColor: AppColors.primary,
                   foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  elevation: 0,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  padding: const EdgeInsets.symmetric(vertical: 11),
+                  minimumSize: const Size(0, 42),
                 ),
               ),
             ),
@@ -588,38 +663,44 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
           ] else if ((order.isRiderAssigned || order.hasLeftPharmacy) &&
               !order.isDelivered) ...[
             Container(
-              padding: const EdgeInsets.all(12),
-              color: Colors.cyan.withValues(alpha: 0.05),
-              child: Column(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: AppColors.info.withValues(alpha: 0.08),
+                borderRadius: const BorderRadius.vertical(
+                  bottom: Radius.circular(13),
+                ),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      const Icon(Icons.delivery_dining_rounded,
-                          size: 16, color: Colors.cyan),
-                      const SizedBox(width: 8),
-                      Text(
-                        order.isOutForDelivery
-                            ? 'Picked Up • Out for Delivery'
-                            : order.isPicked
-                                ? 'Picked Up • Moving to Out for Delivery'
-                                : 'Rider Assigned • Awaiting Pickup',
-                        style: GoogleFonts.inter(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: Colors.cyan,
-                        ),
+                  const Icon(
+                    Icons.delivery_dining_rounded,
+                    size: 16,
+                    color: AppColors.info,
+                  ),
+                  const SizedBox(width: 7),
+                  Flexible(
+                    child: Text(
+                      order.isOutForDelivery
+                          ? 'Out for delivery'
+                          : order.isPicked
+                              ? 'Picked up · Moving to delivery'
+                              : 'Rider assigned · Awaiting pickup',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.inter(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.info,
                       ),
-                    ],
+                    ),
                   ),
                   if (order.hasLeftPharmacy) ...[
-                    const SizedBox(height: 4),
+                    const SizedBox(width: 8),
                     Text(
-                      order.stockDeducted
-                          ? 'Stock updated for this order'
-                          : 'Updating stock…',
+                      order.stockDeducted ? '· Stock updated' : '· Updating stock…',
                       style: GoogleFonts.inter(
-                        fontSize: 10.5,
+                        fontSize: 11,
                         color: colors.textSecondary,
                       ),
                     ),
@@ -629,16 +710,24 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
             ),
           ] else if (order.isDelivered) ...[
             Container(
-              padding: const EdgeInsets.all(12),
-              color: AppColors.success.withValues(alpha: 0.05),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: AppColors.success.withValues(alpha: 0.08),
+                borderRadius: const BorderRadius.vertical(
+                  bottom: Radius.circular(13),
+                ),
+              ),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  const Icon(Icons.check_circle_rounded,
-                      size: 16, color: AppColors.success),
-                  const SizedBox(width: 8),
+                  const Icon(
+                    Icons.check_circle_outline_rounded,
+                    size: 16,
+                    color: AppColors.success,
+                  ),
+                  const SizedBox(width: 7),
                   Text(
-                    'Order Completed & Delivered',
+                    'Delivered',
                     style: GoogleFonts.inter(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
@@ -689,41 +778,43 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     final hasCode = order.hasPickupCode;
 
     return Container(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
       decoration: BoxDecoration(
-        color: AppColors.accent.withValues(alpha: 0.05),
+        color: AppColors.primary.withValues(alpha: 0.05),
+        borderRadius: const BorderRadius.vertical(bottom: Radius.circular(13)),
         border: Border(
-          top: BorderSide(color: AppColors.accent.withValues(alpha: 0.18)),
+          top: BorderSide(color: colors.surfaceLight),
         ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
-            mainAxisAlignment: MainAxisAlignment.center,
             children: [
               Icon(
                 riderAssigned
                     ? Icons.delivery_dining_rounded
                     : Icons.two_wheeler_rounded,
                 size: 16,
-                color: AppColors.accent,
+                color: AppColors.primaryDark,
               ),
-              const SizedBox(width: 8),
-              Text(
-                riderAssigned
-                    ? 'Rider Assigned • Awaiting Pickup'
-                    : 'Packed • Awaiting Rider',
-                style: GoogleFonts.inter(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: AppColors.accent,
+              const SizedBox(width: 7),
+              Expanded(
+                child: Text(
+                  riderAssigned
+                      ? 'Rider assigned · Awaiting pickup'
+                      : 'Packed · Awaiting rider',
+                  style: GoogleFonts.inter(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.primaryDark,
+                  ),
                 ),
               ),
             ],
           ),
           if (hasCode) ...[
-            const SizedBox(height: 12),
+            const SizedBox(height: 10),
             Row(
               children: [
                 Expanded(
@@ -731,20 +822,19 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Pharmacy Pickup Code',
+                        'Pickup Code',
                         style: GoogleFonts.inter(
-                          fontSize: 11,
+                          fontSize: 11.5,
                           fontWeight: FontWeight.w700,
                           color: colors.textPrimary,
                         ),
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        'The rider enters this code to collect the order. '
-                        'Share it only after you have packed and checked the bag.',
+                        'Share only after packing & verifying all items.',
                         style: GoogleFonts.inter(
-                          fontSize: 10.5,
-                          height: 1.35,
+                          fontSize: 11,
+                          height: 1.3,
                           color: colors.textSecondary,
                         ),
                       ),
@@ -754,20 +844,20 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                 const SizedBox(width: 12),
                 Container(
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
                   decoration: BoxDecoration(
                     color: colors.surfaceCard,
                     borderRadius: BorderRadius.circular(10),
                     border: Border.all(
-                      color: AppColors.accent.withValues(alpha: 0.35),
+                      color: AppColors.primary.withValues(alpha: 0.35),
                     ),
                   ),
                   child: Text(
                     order.pickupCode!,
                     style: GoogleFonts.robotoMono(
-                      fontSize: 22,
+                      fontSize: 20,
                       fontWeight: FontWeight.w800,
-                      letterSpacing: 5,
+                      letterSpacing: 4,
                       color: colors.textPrimary,
                     ),
                   ),
@@ -775,13 +865,12 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
               ],
             ),
           ] else ...[
-            const SizedBox(height: 6),
+            const SizedBox(height: 4),
             Text(
-              'The pickup code appears here once a rider is assigned.',
-              textAlign: TextAlign.center,
+              'Pickup code appears here once a rider is assigned.',
               style: GoogleFonts.inter(
-                fontSize: 10.5,
-                color: colors.textHint,
+                fontSize: 11,
+                color: colors.textSecondary,
               ),
             ),
           ],
@@ -790,13 +879,15 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
           // rider enters the code. The rider must check the same lines in his
           // own app, so both sides count the same items.
           if (order.items.isNotEmpty) ...[
-            const SizedBox(height: 12),
+            const SizedBox(height: 10),
+            Divider(height: 1, color: colors.surfaceLight),
+            const SizedBox(height: 8),
             Row(
               children: [
                 Text(
-                  'Order tally',
+                  'Bag Checklist',
                   style: GoogleFonts.inter(
-                    fontSize: 11,
+                    fontSize: 11.5,
                     fontWeight: FontWeight.w700,
                     color: colors.textPrimary,
                   ),
@@ -805,7 +896,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                 Text(
                   '${_checkedItemCount(order)}/${order.items.length} checked',
                   style: GoogleFonts.inter(
-                    fontSize: 10.5,
+                    fontSize: 11,
                     fontWeight: FontWeight.w600,
                     color: _checkedItemCount(order) == order.items.length
                         ? AppColors.success
@@ -828,7 +919,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                   '${entry.value.medicineName} ×${entry.value.quantity}',
                   style: GoogleFonts.inter(
                     fontSize: 12,
-                    color: colors.textPrimary,
+                    color: checked ? colors.textSecondary : colors.textPrimary,
                     decoration: checked ? TextDecoration.lineThrough : null,
                   ),
                 ),
@@ -858,10 +949,11 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     switch (order.status) {
       case 'placed':
         return 'New Order';
+      case 'confirmed':
       case 'accepted':
-        return 'Accepted';
+        return 'Confirmed';
       case 'packed':
-        return order.hasRider ? 'Packed • Rider Assigned' : 'Packed';
+        return order.hasRider ? 'Packed · Rider Assigned' : 'Packed';
       case 'rider_assigned':
         return 'Rider Assigned';
       case 'delivered':
@@ -879,14 +971,15 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     switch (status) {
       case 'placed':
         return AppColors.warning;
+      case 'confirmed':
       case 'accepted':
         return AppColors.primary;
       case 'packed':
-        return AppColors.accent;
+        return AppColors.primaryDark;
       case 'rider_assigned':
       case 'picked':
       case 'out_for_delivery':
-        return Colors.cyan;
+        return AppColors.info;
       case 'delivered':
         return AppColors.success;
       case 'rejected':
@@ -910,7 +1003,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text(
-                'Order accepted. Stock leaves the shelf when the rider picks it up.'),
+                'Order confirmed. Riders can see it now. Stock updated.'),
             backgroundColor: AppColors.success,
           ),
         );

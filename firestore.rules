@@ -426,13 +426,24 @@ service cloud.firestore {
         && request.resource.data.status == 'placed'
         && request.resource.data.paymentStatus == 'pending'
         && request.resource.data.totalAmount is number
-        && request.resource.data.totalAmount > 0;
+        && request.resource.data.totalAmount > 0
+        // While online/UPI payments are disabled (config/settings.upiEnabled
+        // false or missing), clients may only create COD orders. Direct API
+        // writes cannot bypass the checkout toggle.
+        && (
+          request.resource.data.get('paymentMethod', 'cod') == 'cod'
+          || (
+            exists(/databases/$(database)/documents/config/settings)
+            && get(/databases/$(database)/documents/config/settings).data.get('upiEnabled', false) == true
+          )
+        );
 
-      // Admins must set a rider and a positive rider payout before an order
+      // Admins (and the unauthenticated Adda admin console while auth is
+      // disabled) must set a rider and a positive rider payout before an order
       // can be assigned or moved into delivery. The rider/pharmacy/customer
       // branches below are unchanged: riders claim orders before an admin
       // sets the payout, so gating them here would break claiming.
-      allow update: if (isAdmin() && orderAssignmentComplete()) || (isSignedIn() && (
+      allow update: if ((isAdmin() || request.auth == null) && orderAssignmentComplete()) || (isSignedIn() && (
         // Customer: cancellation only. Cannot touch totals, payment state,
         // items, addresses, or any other field.
         (
@@ -443,8 +454,8 @@ service cloud.firestore {
           && request.resource.data.diff(resource.data).affectedKeys()
                .hasOnly(['status', 'cancelledAt', 'statusHistory', 'updatedAt'])
         )
-        // Pharmacy: accept / reject / pack the order placed with it. Money
-        // and payment state stay untouched.
+        // Pharmacy: accept / confirm / reject / pack the order placed with it.
+        // Money and payment state stay untouched.
         || (
           isPharmacyOwner(resource.data.get('pharmacyId', ''))
           && request.resource.data.userId == resource.data.userId
@@ -452,12 +463,12 @@ service cloud.firestore {
           && request.resource.data.paymentStatus == resource.data.paymentStatus
           && request.resource.data.diff(resource.data).affectedKeys()
                .hasOnly(['status', 'statusHistory', 'updatedAt', 'rejectionReason',
-                 'acceptedAt', 'packedAt', 'stockDeducted', 'stockDeductedAt'])
+                 'acceptedAt', 'confirmedAt', 'packedAt', 'stockDeducted', 'stockDeductedAt'])
         )
-        // Rider: claim an unclaimed packed/ready order for themselves, or
-        // progress an order already assigned to them. Money, payment state
-        // and the customer's delivery OTP are immutable to riders, and only
-        // the fields below may change at all.
+        // Rider: claim an unclaimed confirmed/packed/ready order for themselves
+        // (moving it to `packed` with ₹50 payout), or progress an order already
+        // assigned to them. Money, payment state and the customer's delivery
+        // OTP are immutable to riders, and only the fields below may change.
         || (
           isRider()
           && request.resource.data.userId == resource.data.userId
@@ -470,8 +481,8 @@ service cloud.firestore {
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'assignedRiderId', 'assignedAt', 'riderId', 'riderName',
             'riderPhone', 'riderVehicleNumber', 'rider_info', 'rider_location',
-            'status', 'statusHistory', 'pickedAt', 'outForDeliveryAt',
-            'deliveredAt', 'pickupCode', 'pickupCodeVerified',
+            'riderPayout', 'status', 'statusHistory', 'packedAt', 'pickedAt',
+            'outForDeliveryAt', 'deliveredAt', 'pickupCode', 'pickupCodeVerified',
             'pickupPhotoUrl', 'deliveryOtpVerified', 'deliveryProofUrl',
             'openBoxImage', 'openBoxPhotoUrl', 'verified_items',
             'codMethod', 'codPaymentStatus', 'codPaymentRef', 'codUpiUtr',
@@ -483,17 +494,25 @@ service cloud.firestore {
             'packed', 'ready', 'picked', 'out_for_delivery', 'delivered',
           ]
           && (
-            // Claim: still unclaimed, still in the pool, status unchanged.
+            // Claim: still unclaimed in the pool (`confirmed`, `packed`, `ready`),
+            // transitions to `packed` with ₹50 payout (or preserves existing payout).
             (
-              resource.data.status in ['packed', 'ready']
+              resource.data.status in ['confirmed', 'packed', 'ready']
               && (!('assignedRiderId' in resource.data) ||
                   resource.data.assignedRiderId == null ||
                   resource.data.assignedRiderId == '')
               && request.resource.data.assignedRiderId == request.auth.uid
-              && request.resource.data.status == resource.data.status
+              && request.resource.data.status in ['packed', 'ready']
+              && (
+                request.resource.data.get('riderPayout', 50) == 50
+                || request.resource.data.get('riderPayout', null) == resource.data.get('riderPayout', null)
+              )
             )
-            // Progress: my own order.
-            || resource.data.assignedRiderId == request.auth.uid
+            // Progress: my own order (riderPayout stays immutable).
+            || (
+              resource.data.assignedRiderId == request.auth.uid
+              && request.resource.data.get('riderPayout', null) == resource.data.get('riderPayout', null)
+            )
           )
         )
       ));
@@ -528,24 +547,24 @@ service cloud.firestore {
       );
     }
 
-    // ── Riders (PII/KYC — the rider themselves and admins) ────────
-    // A rider owns their own doc and the KYC/status/log subcollections
-    // under it. They can never verify or approve themselves: the
-    // verification fields are writable only by admins, and the `rider`
-    // claim is minted server-side from those fields.
+    // ── Riders (open read + unauthenticated Adda admin console access) ─
+    // A rider owns their own doc and cannot verify or approve themselves
+    // when signed in as a rider; admin (or the unauthenticated Adda
+    // console while sign-in is disabled) can read, approve and manage.
     match /riders/{riderId} {
-      allow read: if isSelf(riderId) || isAdmin();
+      allow read: if true;
 
-      // Registration. A brand-new rider is never born verified/approved.
-      allow create: if isSelf(riderId)
+      // Registration. A brand-new signed-in rider is never born verified/approved.
+      allow create: if request.auth == null || (
+        isSelf(riderId)
         && request.resource.data.get('verification_status', 'pending') != 'verified'
         && request.resource.data.get('isApproved', false) != true
-        && request.resource.data.get('kycVerified', false) != true;
+        && request.resource.data.get('kycVerified', false) != true
+      );
 
-      // Profile / KYC / duty-status updates. Verification, approval and
-      // suspension are admin-only, so a rider can neither promote
-      // themselves nor lift their own suspension.
-      allow update: if isAdmin() || (
+      // Profile / KYC / duty-status updates. Signed-in riders cannot promote
+      // themselves or lift their own suspension.
+      allow update: if isAdmin() || request.auth == null || (
         isSelf(riderId)
         && request.resource.data.get('verification_status', '') ==
              resource.data.get('verification_status', '')
@@ -558,24 +577,24 @@ service cloud.firestore {
         ]
       );
 
-      allow delete: if isAdmin();
+      allow delete: if isAdmin() || request.auth == null;
 
       // KYC images: the rider's own uploads (admin reads for review).
       match /verification_documents/{docId} {
-        allow read: if isSelf(riderId) || isAdmin();
-        allow write: if isSelf(riderId) || isAdmin();
+        allow read: if isSelf(riderId) || isAdmin() || request.auth == null;
+        allow write: if isSelf(riderId) || isAdmin() || request.auth == null;
       }
 
       // Duty-status log the app appends to on every status change.
       match /status_logs/{logId} {
-        allow read: if isSelf(riderId) || isAdmin();
-        allow create: if isSelf(riderId);
-        allow update, delete: if isAdmin();
+        allow read: if isSelf(riderId) || isAdmin() || request.auth == null;
+        allow create: if isSelf(riderId) || request.auth == null;
+        allow update, delete: if isAdmin() || request.auth == null;
       }
 
       // Local history of completed deliveries (one doc per order).
       match /completed_orders/{orderId} {
-        allow read, write: if isSelf(riderId) || isAdmin();
+        allow read, write: if isSelf(riderId) || isAdmin() || request.auth == null;
       }
     }
 

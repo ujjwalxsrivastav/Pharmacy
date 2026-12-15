@@ -241,7 +241,7 @@ class KlinixyOrder {
         statusHistory = statusHistory ?? [];
 
   bool get isPlaced => status == 'placed';
-  bool get isAccepted => status == 'accepted';
+  bool get isAccepted => status == 'accepted' || status == 'confirmed';
   bool get isPacked => status == 'packed';
   bool get isRiderAssigned => status == 'rider_assigned';
   bool get isPicked => status == 'picked';
