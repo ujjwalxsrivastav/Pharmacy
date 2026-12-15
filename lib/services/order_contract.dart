@@ -45,6 +45,7 @@ String _orderAddress(Map<String, dynamic> data) {
 /// Item in a Klinixy quick-commerce order.
 class OrderItem {
   final String medicineId;
+  final String? productId;
   final String medicineName;
   final int quantity;
   final double unitPrice;
@@ -52,6 +53,7 @@ class OrderItem {
 
   OrderItem({
     required this.medicineId,
+    this.productId,
     required this.medicineName,
     required this.quantity,
     required this.unitPrice,
@@ -63,7 +65,8 @@ class OrderItem {
     final unitPrice = ((data['unitPrice'] ?? data['price'] ?? 0.0) as num).toDouble();
     final totalRaw = data['totalPrice'];
     return OrderItem(
-      medicineId: data['medicineId'] ?? '',
+      medicineId: data['medicineId'] ?? data['productId'] ?? '',
+      productId: data['productId'] ?? data['medicineId'] ?? '',
       medicineName: (data['medicineName'] ?? data['name'] ?? '').toString(),
       quantity: quantity,
       unitPrice: unitPrice,

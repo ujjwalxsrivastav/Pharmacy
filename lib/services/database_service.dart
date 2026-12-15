@@ -636,11 +636,46 @@ class DatabaseService {
   }) async {
     final orderRef = _db.collection('orders').doc(order.id);
 
+    // Map medicine name (lowercased, cleaned) → stock doc id, so orders whose
+    // productId is a random Firestore id can still find the stock row.
+    final stockByName = <String, String>{};
+    try {
+      final snap = await _rootPharmacyRef.collection('stock').get();
+      for (final doc in snap.docs) {
+        final data = doc.data();
+        final name = ((data['name'] ?? '') as String).toLowerCase().trim();
+        if (name.isNotEmpty) stockByName[name] = doc.id;
+        // Also index the doc id itself (lowercase, no separators).
+        stockByName[doc.id.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '')] = doc.id;
+      }
+    } catch (_) {}
+
+    String resolveStockId(OrderItem item) {
+      final candidates = [
+        if (item.productId?.isNotEmpty ?? false) item.productId!,
+        item.medicineId,
+        item.medicineName,
+      ];
+      for (final cand in candidates) {
+        final key = cand.toLowerCase().trim();
+        if (stockByName.containsKey(key)) {
+          return stockByName[key]!;
+        }
+        final slug = cand.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '');
+        if (stockByName.containsKey(slug)) {
+          return stockByName[slug]!;
+        }
+      }
+      // Fall back to productId / medicineId as before.
+      return item.productId ?? item.medicineId;
+    }
+
     await _db.runTransaction((transaction) async {
       // 1. Verify and check stock for each item
       for (final item in order.items) {
+        final prodId = resolveStockId(item);
         final stockDocRef =
-            _rootPharmacyRef.collection('stock').doc(item.medicineId);
+            _rootPharmacyRef.collection('stock').doc(prodId);
         final stockSnap = await transaction.get(stockDocRef);
         if (stockSnap.exists && stockSnap.data() != null) {
           final currentStock =
@@ -652,14 +687,25 @@ class DatabaseService {
         }
       }
 
-      // 2. Update order state.
-      // Stock does NOT leave here any more: the bag can still be rejected or
-      // never collected. It leaves once, at pickup, in settlePickupStock().
-      // statusHistory is a MAP on every order (the customer app writes
-      // {placed: ...}, the rider app adds picked / out_for_delivery as keys),
-      // so each step must be written with dot notation into that map.
+      // 2. Deduct stock immediately when the order is accepted.
+      // This keeps the pharmacy's live inventory in sync right away.
+      for (final item in order.items) {
+        final prodId = resolveStockId(item);
+        final stockDocRef =
+            _rootPharmacyRef.collection('stock').doc(prodId);
+        final stockSnap = await transaction.get(stockDocRef);
+        if (stockSnap.exists && stockSnap.data() != null) {
+          final currentStock =
+              ((stockSnap.data()!['stock'] ?? 0) as num).toInt();
+          final nextStock = (currentStock - item.quantity) < 0 ? 0 : currentStock - item.quantity;
+          transaction.update(stockDocRef, {'stock': nextStock});
+        }
+      }
+
+      // 3. Update order state.
       transaction.update(orderRef, {
         'status': 'accepted',
+        'stockDeducted': true,
         'acceptedAt': FieldValue.serverTimestamp(),
         'updatedAt': FieldValue.serverTimestamp(),
         'statusHistory.accepted': FieldValue.serverTimestamp(),
