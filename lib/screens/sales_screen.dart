@@ -7,6 +7,7 @@ import '../providers/providers.dart';
 import '../models/sale.dart';
 import '../models/medicine.dart';
 import '../services/database_service.dart';
+import '../services/order_contract.dart';
 import '../services/printer_service.dart';
 import '../widgets/bill_receipt_dialog.dart';
 import '../utils/csv_export.dart';
@@ -31,6 +32,7 @@ class _SalesScreenState extends ConsumerState<SalesScreen> {
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
     final salesAsync = ref.watch(salesStreamProvider);
+    final ordersAsync = ref.watch(ordersStreamProvider);
     final medicinesAsync = ref.watch(medicinesStreamProvider);
     final profile = ref.watch(pharmacyProfileProvider).valueOrNull;
     final db = ref.watch(databaseServiceProvider);
@@ -41,8 +43,13 @@ class _SalesScreenState extends ConsumerState<SalesScreen> {
       body: SafeArea(
         child: salesAsync.when(
           data: (allSales) {
-            final filteredSales =
-                _filterSalesByRange(allSales, _selectedRange, _customRange);
+            // Online orders that were delivered are real sales too. The old
+            // Reports tab counted only counter bills, so a shop with online
+            // orders showed ₹0 here.
+            final onlineSales =
+                deliveredOrdersAsSales(ordersAsync.valueOrNull ?? const []);
+            final filteredSales = _filterSalesByRange(
+                [...allSales, ...onlineSales], _selectedRange, _customRange);
             final medicines = medicinesAsync.valueOrNull ?? [];
 
             // Math calculations
@@ -1523,11 +1530,17 @@ class _SalesScreenState extends ConsumerState<SalesScreen> {
     for (final sale in sales) {
       if (sale.billType == 'refund') continue;
       for (final item in sale.items) {
-        final key = item.medicineId.isNotEmpty
-            ? item.medicineId
-            : item.medicineName.toLowerCase();
-        soldQuantities[key] =
-            (soldQuantities[key] ?? 0) + item.quantity;
+        // Index by id AND by name, so stock rows whose id differs from the
+        // order item id still match by medicine name.
+        if (item.medicineId.isNotEmpty) {
+          soldQuantities[item.medicineId] =
+              (soldQuantities[item.medicineId] ?? 0) + item.quantity;
+        }
+        final nameKey = item.medicineName.toLowerCase().trim();
+        if (nameKey.isNotEmpty) {
+          soldQuantities[nameKey] =
+              (soldQuantities[nameKey] ?? 0) + item.quantity;
+        }
       }
     }
 
@@ -1537,7 +1550,10 @@ class _SalesScreenState extends ConsumerState<SalesScreen> {
         final sold = soldQuantities[m.id] ??
             soldQuantities[m.name.toLowerCase()] ??
             0;
-        if (sold <= 2) {
+        // Only items with NO sales in the selected period are "not selling".
+        // A small sold count (1-2) still belongs to the top-selling side, so
+        // the same medicine never shows up in both lists.
+        if (sold == 0) {
           slowMoving.add({
             'name': m.name,
             'category': m.category,

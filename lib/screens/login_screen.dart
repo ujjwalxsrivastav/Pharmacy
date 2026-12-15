@@ -8,6 +8,8 @@ import '../services/auth_service.dart';
 import '../services/email_otp_service.dart';
 import '../services/phone_otp_service.dart';
 import '../utils/india_locations.dart';
+import '../widgets/map_location_picker.dart';
+import 'package:latlong2/latlong.dart';
 
 class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({super.key});
@@ -38,6 +40,8 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
   String? _state;
   String? _city;
   String? _area;
+  // Store pickup point picked on the map at sign-up.
+  LatLng? _storeLocation;
 
   // email OTP
   bool _otpSent = false;
@@ -540,6 +544,13 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                         onChanged: (v) => setState(() => _area = v),
                       ),
                       const SizedBox(height: 14),
+                      _label('Store location on map *', colors),
+                      MapLocationPicker(
+                        value: _storeLocation,
+                        onPicked: (point) =>
+                            setState(() => _storeLocation = point),
+                      ),
+                      const SizedBox(height: 14),
                       _label('Pincode', colors),
                       _field(
                         controller: _pincodeCtrl,
@@ -896,6 +907,10 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
       _snack('Verify your mobile number before you register.');
       return;
     }
+    if (_isSignUp && _storeLocation == null) {
+      _snack('Tap the map to set your store pickup location before you register.');
+      return;
+    }
 
     setState(() => _isLoading = true);
     try {
@@ -910,6 +925,8 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
               pincode: _pincodeCtrl.text,
               city: _city!,
               area: _area!,
+              latitude: _storeLocation?.latitude,
+              longitude: _storeLocation?.longitude,
             );
       } else {
         await ref.read(authServiceProvider).signIn(

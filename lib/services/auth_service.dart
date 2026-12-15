@@ -174,6 +174,8 @@ class AuthService {
     required String pincode,
     required String city,
     required String area,
+    double? latitude,
+    double? longitude,
   }) async {
     final credential = await _auth.createUserWithEmailAndPassword(
       email: email.trim(),
@@ -197,6 +199,16 @@ class AuthService {
       pincode: pincode.trim(),
       city: city.trim(),
       area: area.trim(),
+      // Pickup point picked on the map at sign-up. Saved as `location`
+      // GeoPoint + lat/lng, the fields the admin console and the customer
+      // allocation read.
+      location: (latitude != null && longitude != null)
+          ? GeoPoint(latitude, longitude)
+          : null,
+      locationUpdatedAt: (latitude != null && longitude != null)
+          ? DateTime.now()
+          : null,
+      locationUpdatedBy: (latitude != null && longitude != null) ? uid : null,
     );
 
     final batch = _db.batch();
@@ -660,7 +672,10 @@ class AuthService {
     required String docPath,
     required String pharmacyName,
     required String handlerName,
-    GeoPoint? location,
+    /// A new pickup point picked on the map. It is NOT written to
+    /// `location` — it goes to the pending fields and waits for an admin
+    /// to approve it, so orders keep using the approved point until then.
+    GeoPoint? requestedLocation,
     String? address,
     String? phone,
     String? email,
@@ -681,13 +696,15 @@ class AuthService {
       updateData['email'] = email.trim();
     }
 
-    if (location != null) {
-      updateData['location'] = location;
-      updateData['lat'] = location.latitude;
-      updateData['lng'] = location.longitude;
-      updateData['locationUpdatedAt'] = Timestamp.now();
+    if (requestedLocation != null) {
+      // Location changes need admin approval: keep the approved point in
+      // `location` and park the new one in the pending fields.
+      updateData['pendingLocation'] = requestedLocation;
+      updateData['pendingLocationLat'] = requestedLocation.latitude;
+      updateData['pendingLocationLng'] = requestedLocation.longitude;
+      updateData['pendingLocationAt'] = Timestamp.now();
       if (updatedByUid != null) {
-        updateData['locationUpdatedBy'] = updatedByUid;
+        updateData['pendingLocationBy'] = updatedByUid;
       }
     }
     if (address != null) updateData['address'] = address.trim();
@@ -718,7 +735,7 @@ class AuthService {
         await _db.collection('pharmacyIndex').doc(docSnap.id).set({
           'name': pharmacyName.trim(),
           'ownerName': handlerName.trim(),
-          if (location != null) 'location': location,
+          if (requestedLocation != null) 'pendingLocation': requestedLocation,
           if (isOpen != null) 'isOpen': isOpen,
           'updatedAt': Timestamp.now(),
         }, SetOptions(merge: true));

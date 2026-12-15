@@ -1,4 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import '../models/sale.dart';
 
 /// Returns the trimmed string value, or null when it is missing or blank.
 String? _nonEmptyString(Object? value) {
@@ -58,12 +59,17 @@ class OrderItem {
   });
 
   factory OrderItem.fromMap(Map<String, dynamic> data) {
+    final quantity = ((data['quantity'] ?? data['qty'] ?? 1) as num).toInt();
+    final unitPrice = ((data['unitPrice'] ?? data['price'] ?? 0.0) as num).toDouble();
+    final totalRaw = data['totalPrice'];
     return OrderItem(
       medicineId: data['medicineId'] ?? '',
-      medicineName: data['medicineName'] ?? '',
-      quantity: ((data['quantity'] ?? data['qty'] ?? 1) as num).toInt(),
-      unitPrice: ((data['unitPrice'] ?? 0.0) as num).toDouble(),
-      totalPrice: ((data['totalPrice'] ?? 0.0) as num).toDouble(),
+      medicineName: (data['medicineName'] ?? data['name'] ?? '').toString(),
+      quantity: quantity,
+      unitPrice: unitPrice,
+      totalPrice: totalRaw is num
+          ? totalRaw.toDouble()
+          : unitPrice * quantity,
     );
   }
 
@@ -75,6 +81,65 @@ class OrderItem {
         'unitPrice': unitPrice,
         'totalPrice': totalPrice,
       };
+}
+
+/// Report rows for the pharmacy's DELIVERED online orders. Only delivered
+/// orders count as sales. Orders carry no GST split, so tax stays 0 — never
+/// invent a tax amount. Used by the Dashboard and the Reports/Analytics tab,
+/// which otherwise show ₹0 when the shop has only online orders.
+List<Sale> deliveredOrdersAsSales(List<KlinixyOrder> orders) {
+  final result = <Sale>[];
+  for (final order in orders) {
+    if (!order.isDelivered) continue;
+    final items = <SaleItem>[];
+    for (final item in order.items) {
+      if (item.medicineName.trim().isEmpty && item.medicineId.isEmpty) continue;
+      items.add(SaleItem(
+        medicineId: item.medicineId,
+        medicineName: item.medicineName.trim().isNotEmpty
+            ? item.medicineName.trim()
+            : 'Item',
+        quantity: item.quantity > 0 ? item.quantity : 1,
+        unitPrice: item.unitPrice,
+        totalPrice: item.totalPrice > 0
+            ? item.totalPrice
+            : item.unitPrice * item.quantity,
+        taxAmount: 0.0,
+      ));
+    }
+    if (items.isEmpty) continue;
+    // Count only the medicine prices — never the delivery fee.
+    final itemsTotal = items.fold<double>(0, (sum, i) => sum + i.totalPrice);
+    final medicineTotal = itemsTotal > 0
+        ? itemsTotal
+        : (order.subtotal > 0 ? order.subtotal : order.total);
+    DateTime deliveredAt = order.updatedAt;
+    for (final entry in order.statusHistory) {
+      if (entry.status == 'delivered') {
+        deliveredAt = entry.at;
+        break;
+      }
+    }
+    final shortId = order.id.length > 8 ? order.id.substring(0, 8) : order.id;
+    result.add(Sale(
+      id: 'online_${order.id}',
+      billNo: 'ONLINE-$shortId',
+      billType: 'pakka',
+      medicineId: items.first.medicineId,
+      medicineName: items.first.medicineName,
+      customerName: order.customerName.isNotEmpty
+          ? order.customerName
+          : 'Online Customer',
+      quantity: items.fold<int>(0, (sum, i) => sum + i.quantity),
+      unitPrice: medicineTotal,
+      subtotal: medicineTotal,
+      taxAmount: 0.0,
+      totalPrice: medicineTotal,
+      items: items,
+      date: deliveredAt,
+    ));
+  }
+  return result;
 }
 
 /// History log entry for order status changes.

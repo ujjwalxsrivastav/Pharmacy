@@ -11,6 +11,11 @@ class PharmacyProfile {
   final String state;
   final String pincode;
   final GeoPoint? location;
+  /// A new pickup point the pharmacy picked and sent to the admin. It is
+  /// NOT used for orders until an admin approves it; approval copies it
+  /// into [location].
+  final GeoPoint? pendingLocation;
+  final DateTime? pendingLocationAt;
   final String address;
   final String phone;
   final bool isOpen;
@@ -31,6 +36,8 @@ class PharmacyProfile {
     this.state = '',
     this.pincode = '',
     this.location,
+    this.pendingLocation,
+    this.pendingLocationAt,
     this.address = '',
     this.phone = '',
     this.isOpen = true,
@@ -44,6 +51,9 @@ class PharmacyProfile {
   bool get hasLocation => location != null;
   double? get latitude => location?.latitude;
   double? get longitude => location?.longitude;
+  bool get hasPendingLocation => pendingLocation != null;
+  double? get pendingLatitude => pendingLocation?.latitude;
+  double? get pendingLongitude => pendingLocation?.longitude;
 
   /// Firestore path: cities/{city}/areas/{area}/pharmacies/{uid}
   static String firestorePath(String city, String area, String uid) =>
@@ -142,6 +152,10 @@ class PharmacyProfile {
       state: pState,
       pincode: pPincode,
       location: loc,
+      pendingLocation: _parsePendingLocation(data),
+      pendingLocationAt: data['pendingLocationAt'] is Timestamp
+          ? (data['pendingLocationAt'] as Timestamp).toDate()
+          : null,
       address: pAddress,
       phone: pPhone,
       isOpen: parsedIsOpen,
@@ -161,6 +175,22 @@ class PharmacyProfile {
               : DateTime.now())
           : DateTime.now(),
     );
+  }
+
+  /// Reads the pending pickup point from any of the shapes the pharmacy
+  /// app writes (GeoPoint, {latitude, longitude} map, or flat fields).
+  static GeoPoint? _parsePendingLocation(Map<String, dynamic> data) {
+    final raw = data['pendingLocation'];
+    if (raw is GeoPoint) return raw;
+    if (raw is Map) {
+      final lat = double.tryParse(raw['latitude']?.toString() ?? '');
+      final lng = double.tryParse(raw['longitude']?.toString() ?? '');
+      if (lat != null && lng != null) return GeoPoint(lat, lng);
+    }
+    final lat = double.tryParse(data['pendingLocationLat']?.toString() ?? '');
+    final lng = double.tryParse(data['pendingLocationLng']?.toString() ?? '');
+    if (lat != null && lng != null) return GeoPoint(lat, lng);
+    return null;
   }
 
   Map<String, dynamic> toMap() {

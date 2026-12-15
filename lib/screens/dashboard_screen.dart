@@ -10,6 +10,7 @@ import '../widgets/profile_bottom_sheet.dart';
 import '../widgets/skeleton_loader.dart';
 import '../widgets/bill_receipt_dialog.dart';
 import '../models/sale.dart';
+import '../services/order_contract.dart';
 import 'orders_screen.dart';
 
 class DashboardScreen extends ConsumerWidget {
@@ -30,6 +31,7 @@ class DashboardScreen extends ConsumerWidget {
     final authUser = ref.watch(authUserProvider).valueOrNull;
     final medicinesAsync = ref.watch(medicinesStreamProvider);
     final salesAsync = ref.watch(salesStreamProvider);
+    final ordersAsync = ref.watch(ordersStreamProvider);
     final profileAsync = ref.watch(pharmacyProfileProvider);
     final pendingOrders = ref.watch(pendingOrdersCountProvider);
 
@@ -47,13 +49,18 @@ class DashboardScreen extends ConsumerWidget {
 
             return salesAsync.when(
               data: (sales) {
+                // Counter bills + delivered online orders count as sales.
+                final allSales = [
+                  ...sales,
+                  ...deliveredOrdersAsSales(ordersAsync.valueOrNull ?? const []),
+                ];
                 final today = DateFormat('yyyy-MM-dd').format(now);
-                final todaySales = sales
+                final todaySales = allSales
                     .where((s) => DateFormat('yyyy-MM-dd').format(s.date) == today)
                     .toList();
                 final todayRevenue =
                     todaySales.fold<double>(0, (sum, s) => sum + s.totalPrice);
-                final weeklyData = _calculateWeeklySales(sales);
+                final weeklyData = _calculateWeeklySales(allSales);
                 final profile = profileAsync.valueOrNull;
 
                 final handler = (profile?.handlerName ?? '').trim().isNotEmpty

@@ -202,6 +202,17 @@ service cloud.firestore {
     }
 
 
+    // The pickup point is an admin-approved fact. A pharmacy may ASK for a
+    // new one (the `pendingLocation*` fields), but only an admin may move
+    // `location` — so orders and riders keep the approved point until the
+    // admin approves the request.
+    function keepsLocation() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+        'location', 'lat', 'lng', 'latitude', 'longitude',
+        'locationUpdatedAt', 'locationUpdatedBy',
+      ]);
+    }
+
     // Phone verification is written only by the sendPhoneOtp / verifyPhoneOtp
     // Cloud Functions (the Admin SDK bypasses these rules). Refusing the whole
     // set here means a client cannot swap in an unverified number, cannot
@@ -257,7 +268,7 @@ service cloud.firestore {
             (createsOwnPharmacyDoc() && unverifiedPhoneOnCreate());
           allow update: if isAdmin() ||
             (updatesOwnPharmacyDoc() && keepsApprovalFields() &&
-              keepsPhoneVerification());
+              keepsPhoneVerification() && keepsLocation());
           allow delete: if isAdmin() || updatesOwnPharmacyDoc();
 
           match /{allSub=**} {
@@ -275,7 +286,7 @@ service cloud.firestore {
         (createsOwnPharmacyDoc() && unverifiedPhoneOnCreate());
       allow update: if isAdmin() ||
         (updatesOwnPharmacyDoc() && keepsApprovalFields() &&
-          keepsPhoneVerification());
+          keepsPhoneVerification() && keepsLocation());
       allow delete: if isAdmin() || updatesOwnPharmacyDoc();
 
       match /{allSub=**} {
@@ -294,7 +305,7 @@ service cloud.firestore {
         (createsOwnPharmacyDoc() && unverifiedPhoneOnCreate());
       allow update: if isAdmin() ||
         (updatesOwnPharmacyDoc() && keepsApprovalFields() &&
-          keepsPhoneVerification());
+          keepsPhoneVerification() && keepsLocation());
       allow delete: if isAdmin() || updatesOwnPharmacyDoc();
 
       match /{allSub=**} {
@@ -308,7 +319,7 @@ service cloud.firestore {
         (createsOwnPharmacyDoc() && unverifiedPhoneOnCreate());
       allow update: if isAdmin() ||
         (updatesOwnPharmacyDoc() && keepsApprovalFields() &&
-          keepsPhoneVerification());
+          keepsPhoneVerification() && keepsLocation());
       allow delete: if isAdmin() || updatesOwnPharmacyDoc();
     }
 

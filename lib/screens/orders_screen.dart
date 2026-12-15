@@ -585,7 +585,8 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
             ),
           ] else if (order.isPacked) ...[
             _buildPickupPanel(order, colors),
-          ] else if (order.isRiderAssigned || order.hasLeftPharmacy) ...[
+          ] else if ((order.isRiderAssigned || order.hasLeftPharmacy) &&
+              !order.isDelivered) ...[
             Container(
               padding: const EdgeInsets.all(12),
               color: Colors.cyan.withValues(alpha: 0.05),

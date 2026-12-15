@@ -9,6 +9,8 @@ import '../providers/providers.dart';
 import '../services/auth_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/url_launcher.dart';
+import '../widgets/map_location_picker.dart';
+import 'package:latlong2/latlong.dart';
 
 void showProfileBottomSheet(
   BuildContext context,
@@ -274,7 +276,7 @@ void showProfileBottomSheet(
                         // GPS Coordinates Row
                         _buildInfoTile(
                           icon: Icons.pin_drop_outlined,
-                          label: 'GPS Coordinates',
+                          label: 'Pickup Location (approved)',
                           value: hasLoc
                               ? '${profile!.latitude!.toStringAsFixed(6)}, ${profile.longitude!.toStringAsFixed(6)}'
                               : 'Coordinates not set',
@@ -295,6 +297,29 @@ void showProfileBottomSheet(
                                 )
                               : null,
                         ),
+                        if (profile?.hasPendingLocation == true) ...[
+                          Divider(height: 1, indent: 48, color: colors.surfaceLight),
+                          _buildInfoTile(
+                            icon: Icons.hourglass_top_rounded,
+                            label: 'Location change waiting for admin',
+                            value:
+                                '${profile!.pendingLatitude!.toStringAsFixed(6)}, ${profile.pendingLongitude!.toStringAsFixed(6)}',
+                            colors: colors,
+                            trailing: TextButton.icon(
+                              onPressed: () {
+                                launchUrlString(
+                                  'https://www.google.com/maps/search/?api=1&query=${profile.pendingLatitude},${profile.pendingLongitude}',
+                                );
+                              },
+                              icon: const Icon(Icons.open_in_new, size: 14),
+                              label: const Text('Map'),
+                              style: TextButton.styleFrom(
+                                foregroundColor: AppColors.warning,
+                                visualDensity: VisualDensity.compact,
+                              ),
+                            ),
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -460,10 +485,16 @@ void showEditProfileDialog(
   final gstinCtrl = TextEditingController(text: profile?.gstin ?? '');
   final radiusCtrl = TextEditingController(text: (profile?.deliveryRadiusKm ?? 5.0).toString());
 
-  final latCtrl = TextEditingController(
-      text: profile?.latitude != null ? profile!.latitude!.toStringAsFixed(6) : '');
-  final lngCtrl = TextEditingController(
-      text: profile?.longitude != null ? profile!.longitude!.toStringAsFixed(6) : '');
+  final profileLat = profile?.latitude;
+  final profileLng = profile?.longitude;
+  final pendingLat = profile?.pendingLatitude;
+  final pendingLng = profile?.pendingLongitude;
+  // Show the point that is waiting for approval first, else the approved one.
+  LatLng? pickedLocation = (pendingLat != null && pendingLng != null)
+      ? LatLng(pendingLat, pendingLng)
+      : (profileLat != null && profileLng != null)
+          ? LatLng(profileLat, profileLng)
+          : null;
 
   bool isOpen = profile?.isOpen ?? true;
   bool isDetectingGps = false;
@@ -474,9 +505,10 @@ void showEditProfileDialog(
     builder: (dlgContext) {
       return StatefulBuilder(
         builder: (context, setDlgState) {
-          final lat = double.tryParse(latCtrl.text.trim());
-          final lng = double.tryParse(lngCtrl.text.trim());
-          final hasValidCoords = lat != null && lng != null && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+          final lat = pickedLocation?.latitude;
+          final lng = pickedLocation?.longitude;
+          final hasValidCoords =
+              lat != null && lng != null && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
 
           return AlertDialog(
             backgroundColor: colors.surfaceCard,
@@ -726,27 +758,23 @@ void showEditProfileDialog(
                               ],
                             ),
                             const SizedBox(height: 10),
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: _buildCoordField(
-                                    controller: latCtrl,
-                                    label: 'Latitude',
-                                    colors: colors,
-                                    onChanged: (_) => setDlgState(() {}),
-                                  ),
-                                ),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: _buildCoordField(
-                                    controller: lngCtrl,
-                                    label: 'Longitude',
-                                    colors: colors,
-                                    onChanged: (_) => setDlgState(() {}),
-                                  ),
-                                ),
-                              ],
+                            MapLocationPicker(
+                              value: pickedLocation,
+                              height: 220,
+                              onPicked: (point) =>
+                                  setDlgState(() => pickedLocation = point),
                             ),
+                            if (profile?.hasPendingLocation == true) ...[
+                              const SizedBox(height: 8),
+                              Text(
+                                'A location change is waiting for admin approval. Orders keep using the approved point until then.',
+                                style: GoogleFonts.inter(
+                                  fontSize: 11,
+                                  color: AppColors.warning,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
                             const SizedBox(height: 10),
                             SizedBox(
                               width: double.infinity,
@@ -777,8 +805,10 @@ void showEditProfileDialog(
                                               accuracy: LocationAccuracy.high,
                                             ),
                                           );
-                                          latCtrl.text = pos.latitude.toStringAsFixed(6);
-                                          lngCtrl.text = pos.longitude.toStringAsFixed(6);
+                                          setDlgState(() {
+                                            pickedLocation = LatLng(
+                                                pos.latitude, pos.longitude);
+                                          });
                                         } catch (e) {
                                           if (context.mounted) {
                                             ScaffoldMessenger.of(context).showSnackBar(
@@ -839,18 +869,28 @@ void showEditProfileDialog(
                         try {
                           final docPath = loc?.path ?? 'pharmacies/$docId';
 
-                          GeoPoint? geoPoint;
-                          final parsedLat = double.tryParse(latCtrl.text.trim());
-                          final parsedLng = double.tryParse(lngCtrl.text.trim());
-                          if (parsedLat != null && parsedLng != null) {
-                            geoPoint = GeoPoint(parsedLat, parsedLng);
+                          // A changed pin is a REQUEST: it goes to the admin
+                          // and only becomes the pickup point after approval.
+                          GeoPoint? requestedLocation;
+                          if (pickedLocation != null) {
+                            final moved = profileLat == null ||
+                                profileLng == null ||
+                                (pickedLocation!.latitude - profileLat).abs() >
+                                    0.00001 ||
+                                (pickedLocation!.longitude - profileLng).abs() >
+                                    0.00001;
+                            if (moved) {
+                              requestedLocation = GeoPoint(
+                                  pickedLocation!.latitude,
+                                  pickedLocation!.longitude);
+                            }
                           }
 
                           await ref.read(authServiceProvider).updatePharmacyProfile(
                                 docPath: docPath,
                                 pharmacyName: nameCtrl.text.trim(),
                                 handlerName: handlerCtrl.text.trim(),
-                                location: geoPoint,
+                                requestedLocation: requestedLocation,
                                 address: addressCtrl.text.trim(),
                                 phone: phoneCtrl.text.trim(),
                                 email: emailCtrl.text.trim(),
@@ -863,8 +903,10 @@ void showEditProfileDialog(
                           if (dlgContext.mounted) {
                             Navigator.pop(dlgContext);
                             ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text('Pharmacy profile & location updated successfully!'),
+                              SnackBar(
+                                content: Text(requestedLocation != null
+                                    ? 'Profile saved. The new pickup location is sent to the admin for approval.'
+                                    : 'Pharmacy profile updated successfully!'),
                                 backgroundColor: AppColors.success,
                               ),
                             );
@@ -930,31 +972,6 @@ Widget _buildTextField({
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(12),
         borderSide: const BorderSide(color: AppColors.primary, width: 1.5),
-      ),
-    ),
-  );
-}
-
-Widget _buildCoordField({
-  required TextEditingController controller,
-  required String label,
-  required AppColors colors,
-  required ValueChanged<String> onChanged,
-}) {
-  return TextFormField(
-    controller: controller,
-    onChanged: onChanged,
-    keyboardType: const TextInputType.numberWithOptions(decimal: true, signed: true),
-    style: GoogleFonts.inter(fontSize: 12, color: colors.textPrimary),
-    decoration: InputDecoration(
-      labelText: label,
-      labelStyle: GoogleFonts.inter(fontSize: 11, color: colors.textSecondary),
-      filled: true,
-      fillColor: colors.surfaceCard,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(10),
-        borderSide: BorderSide(color: colors.surfaceLight),
       ),
     ),
   );
