@@ -87,3 +87,13 @@ coverage/
 # Functions dependencies (installed by npm, never committed)
 functions/node_modules/
 functions/.env
+
+# Secrets — API keys (Fast2SMS, Resend etc.) sirf Firebase Secret Manager me
+.env
+.env.*
+!.env.example
+functions/.env.*
+functions/.secret.local
+**/key.properties
+*.jks
+*.keystore
