@@ -1,3 +1,64 @@
+// ══════════════════════════════════════════════════════════════════
+// HARDENED COPY — 29 Dec 2026 (security audit fix, finding C1)
+// ══════════════════════════════════════════════════════════════════
+// IMPORTANT CONTEXT: the LIVE rules exported from the Firebase
+// console (klinixy-68521-firestore.rules, this folder) are ALREADY
+// hardened and do NOT contain the holes the audit found in the old
+// repo copies (Pharmacy/firestore.rules 725 lines had
+// `isAdmin()` true when unauthenticated; klinixy-rename copy had
+// orders/riders/notification_campaigns open to unauthenticated
+// access). In live: isAdmin() requires auth, orders are
+// owner/rider/pharmacy/admin only, riders self/admin, campaigns
+// admin-only, pharmacy subcollections private except stock,
+// products/stock owner-or-admin write. The audit risk that remains
+// is a future deploy from a stale repo copy re-opening those holes
+// — sync this file into Pharmacy/, Klinixy_rider/ and the customer
+// repo (byte-identical), or remove firestore from their
+// firebase.json, so no repo deploy can downgrade live rules.
+//
+// CHANGES IN THIS .FIXED FILE vs live (deliberately minimal —
+// orders/riders/pharmacy blocks untouched to avoid breaking apps):
+//   1. reviews update: owner can no longer change userId or set a
+//      rating outside 1..5 (create already enforced both; update
+//      did not). Legit app edits keep userId and a 1-5 rating, so
+//      this cannot break the app.
+//   Everything else is identical to live (line endings
+//   normalised CRLF -> LF only).
+//
+// RESIDUAL ACCEPTED RISKS (by design / app depends on them —
+// tightening any of these WOULD break functionality, so they stay
+// until the noted future work):
+//   * coupons + config/settings public read — app reads pricing,
+//     COD/UPI toggles and coupon list pre-login. Coupon codes are
+//     enumerable; treat codes as public, rely on server-side
+//     discount validation at order time. Razorpay Key ID in config
+//     is publishable, fine. NEVER put a Key Secret in config.
+//   * analytics_events create without auth (keys capped at 40,
+//     read admin-only, update/delete denied) — guest analytics.
+//     Spam/cost abuse possible; rules cannot rate-limit. Future:
+//     App Check enforcement on Firestore.
+//   * user_analytics anon_/guest_ docs writable without auth
+//     (keys capped at 40) — pre-login live analytics in Adda.
+//     Anyone can overwrite a guest doc; no PII should be stored.
+//   * prescriptions create without auth for anon_<timestamp>
+//     owners (read owner/admin only) — guest Rx upload by design.
+//     Spam vector; future: App Check + rate-limit function.
+//   * pharmacies + cities/areas mirrors public read (business
+//     listing: name, phone, location, stock) — intended for
+//     discovery. Sales/purchaseOrders/suppliers/counters are
+//     already private (owner/admin).
+//   * counters: any signed-in user can advance seq monotonically
+//     (cannot rewind). Jumping it far is a nuisance DoS on order
+//     numbering; capping increments risks breaking order creation
+//     batching, so left as-is. Future: move counters to a
+//     Cloud Function.
+//   * reviews public read — intended (social proof).
+//
+// DEPLOY: Firebase console → klinixy-68521 → Firestore → Rules →
+// paste → Publish, then run TEST-CHECKLIST.md. Rollback: republish
+// klinixy-68521-firestore.rules (the exported live file).
+// ══════════════════════════════════════════════════════════════════
+
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -772,7 +833,14 @@ service cloud.firestore {
         && request.resource.data.rating is number
         && request.resource.data.rating >= 1
         && request.resource.data.rating <= 5;
-      allow update, delete: if isSignedIn() && isOwner(resource.data.userId);
+      // Hardened 29 Dec: update keeps ownership + rating range
+      // (create already enforced both). Delete unchanged.
+      allow update: if isSignedIn() && isOwner(resource.data.userId)
+        && request.resource.data.userId == resource.data.userId
+        && request.resource.data.rating is number
+        && request.resource.data.rating >= 1
+        && request.resource.data.rating <= 5;
+      allow delete: if isSignedIn() && isOwner(resource.data.userId);
     }
 
     // ── Rider tips (one immutable document per order) ─────────────
