@@ -42,15 +42,15 @@ service cloud.firestore {
     function isSuperAdmin() {
       return isSignedIn() && (
         request.auth.token.superadmin == true ||
-        request.auth.token.email == 'ceo@klinixy.com'
+        request.auth.token.email == 'ceo@klinixy.com' ||
+        request.auth.token.email == 'admin8415@klinixy.com'
       );
     }
 
-    // Admin = superadmin claim / allowlisted email, an admin_users record with
-    // a privileged role, or the unauthenticated Adda admin console (the owner
-    // runs adda/index.html locally without sign-in).
+    // Admin = superadmin claim / allowlisted email, or an admin_users record
+    // with a privileged role. Never allow unauthenticated admin access.
     function isAdmin() {
-      return request.auth == null || isSuperAdmin() || (
+      return isSuperAdmin() || (
         isSignedIn() &&
         exists(/databases/$(database)/documents/admin_users/$(request.auth.uid)) &&
         get(/databases/$(database)/documents/admin_users/$(request.auth.uid)).data.role in
@@ -112,6 +112,53 @@ service cloud.firestore {
         && request.resource.data.get('riderPayout', null) is number
         && request.resource.data.riderPayout > 0
       );
+    }
+
+    // The root pharmacy is an admin-only fallback: only Adda (admin) may
+    // assign an order to it. A signed-in customer cannot create an order
+    // that routes to root through pharmacyId, allocatedPharmacyIds or any
+    // per-item allocation entry.
+    function rootNotAutoAssigned(data) {
+      let allocated = data.get('allocatedPharmacyIds', []);
+      let allocations = data.get('allocations', {});
+      return data.get('pharmacyId', '') != 'root'
+        && data.get('assignedPharmacyId', '') != 'root'
+        && !(allocated is list && 'root' in allocated)
+        && !(allocations is map && 'root' in allocations.values());
+    }
+
+    // Optional 1..5 category rating used by rider_reviews. Missing/null is
+    // allowed so a customer can submit only an overall rating.
+    function isValidOptionalRating(v) {
+      return v == null || (v is number && v >= 1 && v <= 5);
+    }
+
+    // Optional free-text note (rider/customer display name, feedback).
+    function isValidOptionalText(v) {
+      return v == null || (v is string && v.size() <= 500);
+    }
+
+    // The order the customer is trying to tip/review must exist, belong to
+    // the signed-in customer, and currently be assigned to this rider.
+    function orderLinkedToCustomerRider(orderId, riderId) {
+      return exists(/databases/$(database)/documents/orders/$(orderId))
+        && get(/databases/$(database)/documents/orders/$(orderId)).data.get('userId', '') == request.auth.uid
+        && get(/databases/$(database)/documents/orders/$(orderId)).data.get('assignedRiderId', '') == riderId;
+    }
+
+    // Allows the owning customer (or assigned rider) to read a non-existent
+    // tip/review doc without leaking whether other orders have one. Needed
+    // because both clients subscribe to a fixed doc path before any tip or
+    // review exists.
+    function canProbeOrderFeedback(orderId) {
+      return exists(/databases/$(database)/documents/orders/$(orderId))
+        && (
+          get(/databases/$(database)/documents/orders/$(orderId)).data.get('userId', '') == request.auth.uid
+          || (
+            isRider()
+            && get(/databases/$(database)/documents/orders/$(orderId)).data.get('assignedRiderId', '') == request.auth.uid
+          )
+        );
     }
 
     // ── Pharmacy helpers ──────────────────────────────────────────
@@ -211,6 +258,7 @@ service cloud.firestore {
       return !request.resource.data.diff(resource.data).affectedKeys().hasAny([
         'location', 'lat', 'lng', 'latitude', 'longitude',
         'locationUpdatedAt', 'locationUpdatedBy',
+        'geohash', 'geohashUpdatedAt',
       ]);
     }
 
@@ -237,8 +285,33 @@ service cloud.firestore {
     // ── Public catalogue (read-only for guests) ───────────────────
     // Pharmacies write the shared product catalogue from their inventory
     // screen (best-effort ecosystem sync), so a signed-in write is allowed.
-    match /products/{productId} { allow read: if true; allow write: if isAdmin() || isSignedIn(); }
-    match /{path=**}/products/{productId} { allow read: if true; allow write: if isAdmin() || isSignedIn(); }
+    // ── Catalog / products (public read, admin or owning pharmacy write) ──
+    function ownsCatalogCreate() {
+      return isSignedIn() && isPharmacyOwner(request.resource.data.get('pharmacyId', ''));
+    }
+
+    function ownsCatalogUpdate() {
+      return isSignedIn()
+        && isPharmacyOwner(resource.data.get('pharmacyId', ''))
+        && isPharmacyOwner(request.resource.data.get('pharmacyId', ''));
+    }
+
+    function ownsCatalogDelete() {
+      return isSignedIn() && isPharmacyOwner(resource.data.get('pharmacyId', ''));
+    }
+
+    match /products/{productId} {
+      allow read: if true;
+      allow create: if isAdmin() || ownsCatalogCreate();
+      allow update: if isAdmin() || ownsCatalogUpdate();
+      allow delete: if isAdmin() || ownsCatalogDelete();
+    }
+    match /{path=**}/products/{productId} {
+      allow read: if true;
+      allow create: if isAdmin() || ownsCatalogCreate();
+      allow update: if isAdmin() || ownsCatalogUpdate();
+      allow delete: if isAdmin() || ownsCatalogDelete();
+    }
 
     match /medicines/{medicineId} { allow read: if true; allow write: if isAdmin(); }
     match /{path=**}/medicines/{medicineId} { allow read: if true; allow write: if isAdmin(); }
@@ -249,8 +322,18 @@ service cloud.firestore {
 
     match /coupons/{couponId} { allow read: if true; allow write: if isAdmin(); }
 
-    match /stock/{productId} { allow read: if true; allow write: if isAdmin() || isSignedIn(); }
-    match /{path=**}/stock/{productId} { allow read: if true; allow write: if isAdmin() || isSignedIn(); }
+    match /stock/{productId} {
+      allow read: if true;
+      allow create: if isAdmin() || ownsCatalogCreate();
+      allow update: if isAdmin() || ownsCatalogUpdate();
+      allow delete: if isAdmin() || ownsCatalogDelete();
+    }
+    match /{path=**}/stock/{productId} {
+      allow read: if true;
+      allow create: if isAdmin() || ownsCatalogCreate();
+      allow update: if isAdmin() || ownsCatalogUpdate();
+      allow delete: if isAdmin() || ownsCatalogDelete();
+    }
 
     match /inventory/{productId} { allow read: if true; allow write: if isAdmin(); }
 
@@ -272,9 +355,14 @@ service cloud.firestore {
               keepsPhoneVerification() && keepsLocation());
           allow delete: if isAdmin() || updatesOwnPharmacyDoc();
 
-          match /{allSub=**} {
+          match /stock/{docId} {
             allow read: if true;
-            allow write: if (isAdmin() || updatesOwnPharmacyDoc()) && catalogueWriteOk();
+            allow write: if (isAdmin() || isPharmacyOwner(pharmacyId)) && catalogueWriteOk();
+          }
+
+          match /{allSub=**} {
+            allow read: if isAdmin() || isPharmacyOwner(pharmacyId);
+            allow write: if (isAdmin() || isPharmacyOwner(pharmacyId)) && catalogueWriteOk();
           }
         }
       }
@@ -290,16 +378,22 @@ service cloud.firestore {
           keepsPhoneVerification() && keepsLocation());
       allow delete: if isAdmin() || updatesOwnPharmacyDoc();
 
-      match /{allSub=**} {
+      match /stock/{docId} {
         allow read: if true;
-        allow write: if (isAdmin() || updatesOwnPharmacyDoc()) && catalogueWriteOk();
+        allow write: if (isAdmin() || isPharmacyOwner(pharmacyId)) && catalogueWriteOk();
+      }
+
+      match /{allSub=**} {
+        allow read: if isAdmin() || isPharmacyOwner(pharmacyId);
+        allow write: if (isAdmin() || isPharmacyOwner(pharmacyId)) && catalogueWriteOk();
       }
     }
 
     // ── Root pharmacies collection (and all subcollections) ───────
     // Subcollections (stock, sales, purchaseOrders, suppliers, counters)
-    // belong to the pharmacy doc above them. A new stock row that claims to
-    // come from the catalogue must point at an approved catalogue entry.
+    // belong to the pharmacy doc above them. Only `stock` is publicly
+    // readable; sales/billing/supplier/counter records are private to the
+    // owning pharmacy and admins.
     match /pharmacies/{pharmacyId} {
       allow read: if true;
       allow create: if isAdmin() ||
@@ -309,8 +403,13 @@ service cloud.firestore {
           keepsPhoneVerification() && keepsLocation());
       allow delete: if isAdmin() || updatesOwnPharmacyDoc();
 
-      match /{allSub=**} {
+      match /stock/{docId} {
         allow read: if true;
+        allow write: if (isAdmin() || isPharmacyOwner(pharmacyId)) && catalogueWriteOk();
+      }
+
+      match /{allSub=**} {
+        allow read: if isAdmin() || isPharmacyOwner(pharmacyId);
         allow write: if (isAdmin() || isPharmacyOwner(pharmacyId)) && catalogueWriteOk();
       }
     }
@@ -343,15 +442,21 @@ service cloud.firestore {
     // ── Fast index (pharmacy sign-up + lookups) ───────────────────
     match /pharmacyIndex/{pharmacyId} {
       allow read: if true;
-      allow create: if isAdmin() || isSignedIn();
-      allow update: if isAdmin() || isSignedIn();
+      allow create: if isAdmin() || isPharmacyOwner(pharmacyId) || createsOwnPharmacyDoc();
+      allow update: if isAdmin() || isPharmacyOwner(pharmacyId) || updatesOwnPharmacyDoc();
       allow delete: if isAdmin();
     }
 
-    // App settings (COD / rider payout / dispatch window etc.) are readable
-    // by the app, writable by admins only.
+    // App settings (COD / rider payout / dispatch window / notifications etc.)
+    // are readable by the app, writable by admins only.
     match /config/{configId} { allow read: if true; allow write: if isAdmin(); }
     match /settings/{settingId} { allow read: if true; allow write: if isAdmin(); }
+
+    // ── Admin notification campaigns (sent via Cloud Function) ────
+    // Notification campaigns (admin console only; Cloud Function processes queue).
+    match /notification_campaigns/{campaignId} {
+      allow read, create, update, delete: if isAdmin();
+    }
 
     // ── Users & private subcollections ────────────────────────────
     match /users/{userId} {
@@ -390,34 +495,26 @@ service cloud.firestore {
 
     // ── Orders ────────────────────────────────────────────────────
     match /orders/{orderId} {
-      // TEMPORARY (owner request, Dec 2026): orders are world-readable so the
-      // local Adda console can load them without a sign-in gate. This exposes
-      // customer names, phone numbers and delivery addresses to anyone who
-      // can reach the Firestore API — the owner asked for this on purpose.
-      // The strict rule is kept below, commented out, so it can go back.
-      //
       // Read: the customer who owns it, an admin, a rider — either the
       // rider it is assigned to, or any approved rider while it is still
       // unclaimed in the offer pool (packed/ready, nobody assigned) — or
       // the pharmacy the order is placed with.
-      //
-      // allow read: if isSignedIn() && (
-      //   isOwner(resource.data.userId) ||
-      //   isAdmin() ||
-      //   isPharmacyOwner(resource.data.get('pharmacyId', '')) ||
-      //   (
-      //     isRider() && (
-      //       resource.data.assignedRiderId == request.auth.uid ||
-      //       (
-      //         (!('assignedRiderId' in resource.data) ||
-      //           resource.data.assignedRiderId == null ||
-      //           resource.data.assignedRiderId == '') &&
-      //         resource.data.status in ['packed', 'ready']
-      //       )
-      //     )
-      //   )
-      // );
-      allow read: if true;
+      allow read: if isSignedIn() && (
+        isOwner(resource.data.userId) ||
+        isAdmin() ||
+        isPharmacyOwner(resource.data.get('pharmacyId', '')) ||
+        (
+          isRider() && (
+            resource.data.assignedRiderId == request.auth.uid ||
+            (
+              (!('assignedRiderId' in resource.data) ||
+                resource.data.assignedRiderId == null ||
+                resource.data.assignedRiderId == '') &&
+              resource.data.status in ['packed', 'ready']
+            )
+          )
+        )
+      );
 
       // Clients can only create an UNPAID order. `paymentStatus` is flipped
       // to 'paid' exclusively by the verifyRazorpayPayment Cloud Function
@@ -428,6 +525,7 @@ service cloud.firestore {
         && request.resource.data.paymentStatus == 'pending'
         && request.resource.data.totalAmount is number
         && request.resource.data.totalAmount > 0
+        && rootNotAutoAssigned(request.resource.data)
         // While online/UPI payments are disabled (config/settings.upiEnabled
         // false or missing), clients may only create COD orders. Direct API
         // writes cannot bypass the checkout toggle.
@@ -444,7 +542,7 @@ service cloud.firestore {
       // can be assigned or moved into delivery. The rider/pharmacy/customer
       // branches below are unchanged: riders claim orders before an admin
       // sets the payout, so gating them here would break claiming.
-      allow update: if ((isAdmin() || request.auth == null) && orderAssignmentComplete()) || (isSignedIn() && (
+      allow update: if (isAdmin() && orderAssignmentComplete()) || (isSignedIn() && (
         // Customer: cancellation only. Cannot touch totals, payment state,
         // items, addresses, or any other field.
         (
@@ -553,19 +651,17 @@ service cloud.firestore {
     // when signed in as a rider; admin (or the unauthenticated Adda
     // console while sign-in is disabled) can read, approve and manage.
     match /riders/{riderId} {
-      allow read: if true;
+      allow read: if isSelf(riderId) || isAdmin();
 
       // Registration. A brand-new signed-in rider is never born verified/approved.
-      allow create: if request.auth == null || (
-        isSelf(riderId)
+      allow create: if isSelf(riderId)
         && request.resource.data.get('verification_status', 'pending') != 'verified'
         && request.resource.data.get('isApproved', false) != true
-        && request.resource.data.get('kycVerified', false) != true
-      );
+        && request.resource.data.get('kycVerified', false) != true;
 
       // Profile / KYC / duty-status updates. Signed-in riders cannot promote
       // themselves or lift their own suspension.
-      allow update: if isAdmin() || request.auth == null || (
+      allow update: if isAdmin() || (
         isSelf(riderId)
         && request.resource.data.get('verification_status', '') ==
              resource.data.get('verification_status', '')
@@ -578,24 +674,24 @@ service cloud.firestore {
         ]
       );
 
-      allow delete: if isAdmin() || request.auth == null;
+      allow delete: if isAdmin();
 
       // KYC images: the rider's own uploads (admin reads for review).
       match /verification_documents/{docId} {
-        allow read: if isSelf(riderId) || isAdmin() || request.auth == null;
-        allow write: if isSelf(riderId) || isAdmin() || request.auth == null;
+        allow read: if isSelf(riderId) || isAdmin();
+        allow write: if isSelf(riderId) || isAdmin();
       }
 
       // Duty-status log the app appends to on every status change.
       match /status_logs/{logId} {
-        allow read: if isSelf(riderId) || isAdmin() || request.auth == null;
-        allow create: if isSelf(riderId) || request.auth == null;
-        allow update, delete: if isAdmin() || request.auth == null;
+        allow read: if isSelf(riderId) || isAdmin();
+        allow create: if isSelf(riderId);
+        allow update, delete: if isAdmin();
       }
 
       // Local history of completed deliveries (one doc per order).
       match /completed_orders/{orderId} {
-        allow read, write: if isSelf(riderId) || isAdmin() || request.auth == null;
+        allow read, write: if isSelf(riderId) || isAdmin();
       }
     }
 
@@ -679,24 +775,132 @@ service cloud.firestore {
       allow update, delete: if isSignedIn() && isOwner(resource.data.userId);
     }
 
-    // ── Order counters ────────────────────────────────────────────
+    // ── Rider tips (one immutable document per order) ─────────────
+    // Keyed by the order id so duplicate tips are structurally impossible:
+    // create is allowed once, update/delete are denied. Rules link the tip
+    // to the exact order + customer + assigned rider and validate the amount
+    // server-side. Tips stay out of `orders.totalAmount` / delivery fees.
+    match /rider_tips/{orderId} {
+      allow get: if isAdmin() || (isSignedIn() && (
+        (resource == null && canProbeOrderFeedback(orderId)) ||
+        (resource != null && (
+          isOwner(resource.data.userId) ||
+          (isRider() && resource.data.riderId == request.auth.uid)
+        ))
+      ));
+      allow list: if isAdmin() || (isSignedIn()
+        && isRider()
+        && resource.data.riderId == request.auth.uid);
+      allow create: if isSignedIn()
+        && request.resource.data.keys().hasAll(['orderId', 'userId', 'riderId', 'amount'])
+        && request.resource.data.keys().hasOnly([
+          'orderId', 'userId', 'riderId', 'riderName', 'customerName',
+          'amount', 'createdAt',
+        ])
+        && request.resource.data.orderId == orderId
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.riderId is string
+        && request.resource.data.riderId.size() > 0
+        && request.resource.data.amount is number
+        && request.resource.data.amount >= 1
+        && request.resource.data.amount <= 10000
+        && isValidOptionalText(request.resource.data.get('riderName', null))
+        && isValidOptionalText(request.resource.data.get('customerName', null))
+        && orderLinkedToCustomerRider(orderId, request.resource.data.riderId)
+        && get(/databases/$(database)/documents/orders/$(orderId)).data.get('status', '') in
+             ['confirmed', 'packed', 'ready', 'picked', 'out_for_delivery', 'delivered'];
+      allow update, delete: if false;
+    }
+
+    // ── Rider reviews / ratings (one editable document per order) ──
+    // Also keyed by order id, so an order has one review the customer can
+    // edit. Only the customer who owns the delivered order may write, and
+    // only for the rider actually assigned to that order. Owners can change
+    // only rating/category/feedback fields; identity links stay immutable.
+    match /rider_reviews/{orderId} {
+      allow get: if isAdmin() || (isSignedIn() && (
+        (resource == null && canProbeOrderFeedback(orderId)) ||
+        (resource != null && (
+          isOwner(resource.data.userId) ||
+          (isRider() && resource.data.riderId == request.auth.uid)
+        ))
+      ));
+      allow list: if isAdmin() || (isSignedIn()
+        && isRider()
+        && resource.data.riderId == request.auth.uid);
+      allow create: if isSignedIn()
+        && request.resource.data.keys().hasAll(['orderId', 'userId', 'riderId', 'rating'])
+        && request.resource.data.keys().hasOnly([
+          'orderId', 'userId', 'riderId', 'riderName', 'customerName',
+          'rating', 'deliverySpeed', 'riderBehaviour', 'packagingHandling',
+          'feedback', 'createdAt', 'updatedAt',
+        ])
+        && request.resource.data.orderId == orderId
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.riderId is string
+        && request.resource.data.riderId.size() > 0
+        && request.resource.data.rating is number
+        && request.resource.data.rating >= 1
+        && request.resource.data.rating <= 5
+        && isValidOptionalRating(request.resource.data.get('deliverySpeed', null))
+        && isValidOptionalRating(request.resource.data.get('riderBehaviour', null))
+        && isValidOptionalRating(request.resource.data.get('packagingHandling', null))
+        && isValidOptionalText(request.resource.data.get('feedback', null))
+        && isValidOptionalText(request.resource.data.get('riderName', null))
+        && isValidOptionalText(request.resource.data.get('customerName', null))
+        && orderLinkedToCustomerRider(orderId, request.resource.data.riderId)
+        && get(/databases/$(database)/documents/orders/$(orderId)).data.get('status', '') == 'delivered';
+      allow update: if isAdmin() || (isSignedIn()
+        && isOwner(resource.data.userId)
+        && request.resource.data.userId == resource.data.userId
+        && request.resource.data.riderId == resource.data.riderId
+        && request.resource.data.orderId == resource.data.orderId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'rating', 'deliverySpeed', 'riderBehaviour', 'packagingHandling',
+          'feedback', 'updatedAt',
+        ])
+        && request.resource.data.rating is number
+        && request.resource.data.rating >= 1
+        && request.resource.data.rating <= 5
+        && isValidOptionalRating(request.resource.data.get('deliverySpeed', null))
+        && isValidOptionalRating(request.resource.data.get('riderBehaviour', null))
+        && isValidOptionalRating(request.resource.data.get('packagingHandling', null))
+        && isValidOptionalText(request.resource.data.get('feedback', null))
+      );
+      allow delete: if isAdmin();
+    }
+
+    // ── Order counters (monotonic increment only) ──────────────────
     match /counters/{counterId} {
       allow read: if isSignedIn();
-      allow create, update: if isSignedIn();
+      allow create: if isAdmin() || (
+        isSignedIn() && request.resource.data.keys().size() <= 10
+      );
+      allow update: if isAdmin() || (
+        isSignedIn()
+        && request.resource.data.keys().size() <= 10
+        && request.resource.data.get('seq', 0) >= resource.data.get('seq', 0)
+        && request.resource.data.get('lastSeq', 0) >= resource.data.get('lastSeq', 0)
+        && request.resource.data.get('count', 0) >= resource.data.get('count', 0)
+      );
       allow delete: if isAdmin();
     }
 
     // ── Analytics (append-only; readable by admins) ───────────────
     match /analytics_events/{eventId} {
-      allow create: if true;
+      allow create: if request.resource.data.keys().size() <= 40;
       allow read: if isAdmin();
       allow update, delete: if false;
     }
 
-    // Live per-user summary is keyed by the user's uid when signed in.
+    // Live per-user summary is keyed by the user's uid when signed in,
+    // or an opaque `anon_`/`guest_` id before sign-in so Android/iOS/Web
+    // analytics sessions appear immediately in Adda Live Analytics.
     match /user_analytics/{trackingId} {
       allow read: if isOwner(trackingId) || isAdmin();
-      allow create, update: if isOwner(trackingId);
+      allow create, update: if (isOwner(trackingId) ||
+        trackingId.matches('^(anon|guest)_.*'))
+        && request.resource.data.keys().size() <= 40;
       allow delete: if isAdmin();
     }
 
